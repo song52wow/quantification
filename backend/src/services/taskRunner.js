@@ -65,6 +65,240 @@ function calculateTPSLPrices(task, currentPrice) {
   return { takeProfitPrice, stopLossPrice };
 }
 
+// 评估单个条件
+function evaluateCondition(condition, indicators, currentPrice) {
+  const { indicator, operator, value, params } = condition;
+  const latest = indicators[indicators.length - 1];
+  const prev = indicators.length > 1 ? indicators[indicators.length - 2] : null;
+
+  const period = params?.period || 14;
+  const multiplier = params?.multiplier || 2.0;
+  const lookback = params?.lookback || 5;
+  const avgPeriod = params?.avgPeriod || 50;
+
+  let indicatorValue = null;
+  let displayValue = '';
+
+  switch (indicator) {
+    // RSI 基础比较
+    case 'RSI': {
+      const rsiKey = `rsi_${period}`;
+      indicatorValue = latest[rsiKey];
+      displayValue = indicatorValue?.toFixed(2);
+      break;
+    }
+    // RSI 上穿确认
+    case 'RSI_CROSS': {
+      const rsiKey = `rsi_${period}`;
+      const currentRSI = latest[rsiKey];
+      const prevRSI = prev ? prev[rsiKey] : null;
+
+      if (currentRSI === undefined || prevRSI === undefined) {
+        return { valid: false, reason: 'RSI data not available' };
+      }
+
+      const threshold = value === 'golden_cross' ? 30 : 70;
+      const crossAbove = prevRSI < threshold && currentRSI >= threshold;
+      const crossBelow = prevRSI > threshold && currentRSI <= threshold;
+
+      if (value === 'golden_cross') {
+        return { valid: true, result: crossAbove, display: `RSI 上穿 ${threshold} (当前:${currentRSI.toFixed(2)},之前:${prevRSI.toFixed(2)})` };
+      }
+      if (value === 'cross_below') {
+        return { valid: true, result: crossBelow, display: `RSI 下穿 ${threshold} (当前:${currentRSI.toFixed(2)},之前:${prevRSI.toFixed(2)})` };
+      }
+      return { valid: false, reason: 'Invalid RSI cross type' };
+    }
+    // EMA
+    case 'EMA': {
+      const emaKey = `ema_${period}`;
+      indicatorValue = latest[emaKey];
+      displayValue = indicatorValue?.toFixed(2);
+      break;
+    }
+    // 价格对比 EMA
+    case 'PRICE_VS_EMA': {
+      const emaKey = `ema_${period}`;
+      const emaValue = latest[emaKey];
+      if (emaValue === undefined) return { valid: false, reason: 'EMA data not available' };
+      indicatorValue = currentPrice - emaValue;
+      displayValue = indicatorValue?.toFixed(2);
+      break;
+    }
+    // MACD
+    case 'MACD': {
+      indicatorValue = latest.macd_histogram !== undefined ? latest.macd_histogram : (latest.macd - latest.macd_signal);
+      displayValue = indicatorValue?.toFixed(4);
+      break;
+    }
+    // MACD 金叉/死叉
+    case 'MACD_CROSS': {
+      const macd = latest.macd;
+      const signal = latest.macd_signal;
+      const prevMacd = prev?.macd;
+      const prevSignal = prev?.macd_signal;
+
+      if (macd === undefined || signal === undefined || prevMacd === undefined || prevSignal === undefined) {
+        return { valid: false, reason: 'MACD data not available' };
+      }
+
+      const crossAbove = prevMacd <= prevSignal && macd > signal;
+      const crossBelow = prevMacd >= prevSignal && macd < signal;
+
+      if (value === 'golden_cross') return { valid: true, result: crossAbove, display: crossAbove ? 'MACD 金叉' : 'MACD 未金叉' };
+      if (value === 'cross_below') return { valid: true, result: crossBelow, display: crossBelow ? 'MACD 死叉' : 'MACD 未死叉' };
+      return { valid: false, reason: 'Invalid MACD cross type' };
+    }
+    // 成交量
+    case 'VOLUME': {
+      indicatorValue = latest.volume;
+      displayValue = indicatorValue?.toFixed(2);
+      break;
+    }
+    // 成交量倍数
+    case 'VOLUME_RATIO': {
+      if (indicators.length < lookback) {
+        return { valid: false, reason: `Need at least ${lookback} bars` };
+      }
+      let sum = 0;
+      for (let i = 1; i <= lookback; i++) {
+        if (indicators[indicators.length - i]) {
+          sum += indicators[indicators.length - i].volume || 0;
+        }
+      }
+      const avgVolume = sum / lookback;
+      indicatorValue = avgVolume > 0 ? latest.volume / avgVolume : null;
+      displayValue = `${indicatorValue?.toFixed(2)}x (当前:${latest.volume?.toFixed(0)},平均:${avgVolume?.toFixed(0)})`;
+      break;
+    }
+    // ATR
+    case 'ATR': {
+      const atrKey = `atr_${period}`;
+      indicatorValue = latest[atrKey];
+      displayValue = indicatorValue?.toFixed(2);
+      break;
+    }
+    // ATR 条件
+    case 'ATR_CONDITION': {
+      const atrKey = `atr_${period}`;
+      const currentATR = latest[atrKey];
+
+      if (currentATR === undefined) {
+        return { valid: false, reason: 'ATR data not available' };
+      }
+
+      if (indicators.length < avgPeriod) {
+        return { valid: false, reason: `Need at least ${avgPeriod} bars` };
+      }
+
+      let sum = 0;
+      for (let i = 1; i <= avgPeriod; i++) {
+        const atrVal = indicators[indicators.length - i]?.[atrKey];
+        if (atrVal !== undefined) sum += atrVal;
+      }
+      const avgATR = sum / avgPeriod;
+      const threshold = avgATR * (value || 1.2);
+
+      const result = currentATR < threshold;
+      return {
+        valid: true,
+        result,
+        display: `ATR ${currentATR?.toFixed(2)} ${result ? '<' : '>='} 平均×${value} (${threshold?.toFixed(2)})`
+      };
+    }
+    // 布林带
+    case 'BB': {
+      const emaKey = `ema_${period}`;
+      const ema = latest[emaKey];
+      if (ema === undefined) return { valid: false, reason: 'EMA data not available' };
+
+      if (indicators.length < period) {
+        return { valid: false, reason: `Need at least ${period} bars` };
+      }
+
+      let sum = 0;
+      for (let i = 0; i < period; i++) {
+        const close = indicators[indicators.length - 1 - i]?.close;
+        if (close !== undefined) sum += close;
+      }
+      const mean = sum / period;
+
+      let sumSq = 0;
+      for (let i = 0; i < period; i++) {
+        const close = indicators[indicators.length - 1 - i]?.close;
+        if (close !== undefined) sumSq += Math.pow(close - mean, 2);
+      }
+      const stdDev = Math.sqrt(sumSq / period);
+
+      const upperBB = ema + stdDev * multiplier;
+      const lowerBB = ema - stdDev * multiplier;
+
+      if (value === 'upper') {
+        indicatorValue = upperBB;
+        displayValue = upperBB?.toFixed(2);
+      } else if (value === 'lower') {
+        indicatorValue = lowerBB;
+        displayValue = lowerBB?.toFixed(2);
+      } else if (value === 'middle') {
+        indicatorValue = ema;
+        displayValue = ema?.toFixed(2);
+      } else if (value === 'position') {
+        indicatorValue = upperBB !== lowerBB ? (currentPrice - lowerBB) / (upperBB - lowerBB) : 0.5;
+        displayValue = indicatorValue?.toFixed(2);
+      } else if (value === 'width') {
+        indicatorValue = (upperBB - lowerBB) / ema * 100;
+        displayValue = `${indicatorValue?.toFixed(2)}%`;
+      }
+      break;
+    }
+    // ADX
+    case 'ADX': {
+      // ADX 需要 sync-indicator 支持，如果数据不可用则跳过此条件
+      const adxKey = `adx_${period}`;
+      const plusDIKey = `plus_di_${period}`;
+
+      const adx = latest[adxKey];
+      const plusDI = latest[plusDIKey];
+
+      // 如果 ADX 数据不可用，跳过该条件（返回 valid: true, result: false）
+      if (adx === undefined && plusDI === undefined) {
+        return { valid: true, result: false, display: `ADX 数据不可用 (sync-indicator 未提供)` };
+      }
+
+      const adxThreshold = params?.adxThreshold || 20;
+      const diThreshold = params?.diThreshold || 25;
+
+      const result = (adx > adxThreshold) && (plusDI > diThreshold);
+      return {
+        valid: true,
+        result,
+        display: `ADX ${adx?.toFixed(2)} > ${adxThreshold} 且 +DI ${plusDI?.toFixed(2)} > ${diThreshold}`
+      };
+    }
+    default:
+      return { valid: false, reason: `Unknown indicator: ${indicator}` };
+  }
+
+  if (indicatorValue === null || indicatorValue === undefined) {
+    return { valid: false, reason: `${indicator} data not available` };
+  }
+
+  let result = false;
+  switch (operator) {
+    case '>': result = indicatorValue > value; break;
+    case '<': result = indicatorValue < value; break;
+    case '>=': result = indicatorValue >= value; break;
+    case '<=': result = indicatorValue <= value; break;
+    default: return { valid: false, reason: `Invalid operator: ${operator}` };
+  }
+
+  return {
+    valid: true,
+    result,
+    display: displayValue ? `${indicator} ${operator} ${value} (${displayValue})` : `${indicator} ${operator} ${value}`
+  };
+}
+
 // 判断是否触发信号
 function evaluateStrategy(task, indicators, currentPrice) {
   if (!task.strategy_config) {
@@ -79,7 +313,34 @@ function evaluateStrategy(task, indicators, currentPrice) {
     return { triggered: false, reason: 'No indicator data' };
   }
 
-  // RSI 策略
+  // 支持新格式：conditions 数组 + logic (AND/OR)
+  if (config.conditions && Array.isArray(config.conditions)) {
+    const results = [];
+    const logic = config.logic || 'AND';
+
+    for (const condition of config.conditions) {
+      const evalResult = evaluateCondition(condition, indicators, currentPrice);
+
+      if (!evalResult.valid) {
+        return { triggered: false, reason: evalResult.reason };
+      }
+
+      results.push(evalResult);
+    }
+
+    let triggered = false;
+    if (logic === 'AND') {
+      triggered = results.every(r => r.result);
+    } else {
+      triggered = results.some(r => r.result);
+    }
+
+    const reason = results.map(r => r.display).join(` ${logic} `);
+
+    return { triggered, reason: triggered ? reason : 'Conditions not met' };
+  }
+
+  // 兼容旧格式
   if (config.indicator === 'RSI') {
     const period = config.period || 14;
     const rsiKey = `rsi_${period}`;
@@ -182,15 +443,16 @@ async function executeTask(task) {
     logTask(task.id, 'info', 'fetch', `Fetching indicators for ${task.symbol} ${task.interval}`);
 
     const strategyConfig = task.strategy_config ? JSON.parse(task.strategy_config) : {};
-    const indicators = [];
-    if (strategyConfig.indicator === 'RSI') {
-      indicators.push('rsi');
-    }
-    if (strategyConfig.indicator === 'EMA') {
-      indicators.push(`ema_${strategyConfig.period || 20}`);
-    }
-    if (strategyConfig.indicator === 'MACD') {
-      indicators.push('macd');
+
+    // 根据条件构建需要请求的指标参数
+    let indicatorParams = {};
+    if (strategyConfig.conditions && Array.isArray(strategyConfig.conditions)) {
+      indicatorParams = indicatorService.buildIndicatorParams(strategyConfig.conditions);
+    } else {
+      // 兼容旧格式
+      if (strategyConfig.indicator === 'RSI') indicatorParams.rsi = true;
+      if (strategyConfig.indicator === 'EMA') indicatorParams[`ema_${strategyConfig.period || 20}`] = true;
+      if (strategyConfig.indicator === 'MACD') indicatorParams.macd = true;
     }
 
     const result = await indicatorService.getIndicators(
@@ -198,7 +460,7 @@ async function executeTask(task) {
       task.symbol,
       task.interval,
       100,
-      indicators.length > 0 ? indicators.reduce((acc, ind) => ({ ...acc, [ind]: true }), {}) : {}
+      indicatorParams
     );
 
     if (!result.success || !result.data || result.data.length === 0) {

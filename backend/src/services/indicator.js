@@ -69,15 +69,106 @@ class IndicatorService {
   // 获取支持的指标列表
   getSupportedIndicators() {
     return [
-      { name: 'RSI', params: [{ key: 'period', default: 14 }] },
-      { name: 'EMA', params: [{ key: 'period', default: 20 }] },
-      { name: 'MACD', params: [
-        { key: 'fast_period', default: 12 },
-        { key: 'slow_period', default: 26 },
-        { key: 'signal_period', default: 9 },
-      ]},
-      { name: 'ATR', params: [{ key: 'period', default: 14 }] },
+      { name: 'RSI', label: 'RSI 相对强弱指标', params: [{ key: 'period', label: '周期', default: 14 }], operator: 'comparison' },
+      { name: 'RSI_CROSS', label: 'RSI 上穿/下穿确认', params: [{ key: 'period', label: '周期', default: 14 }], operator: 'selection' },
+      { name: 'EMA', label: 'EMA 指数移动平均', params: [{ key: 'period', label: '周期', default: 20 }], operator: 'comparison' },
+      { name: 'PRICE_VS_EMA', label: '价格对比 EMA', params: [{ key: 'period', label: 'EMA周期', default: 20 }], operator: 'comparison' },
+      { name: 'MACD', label: 'MACD 柱状图', params: [
+        { key: 'fast_period', label: '快线周期', default: 12 },
+        { key: 'slow_period', label: '慢线周期', default: 26 },
+        { key: 'signal_period', label: '信号线周期', default: 9 },
+      ], operator: 'comparison' },
+      { name: 'MACD_CROSS', label: 'MACD 金叉/死叉', params: [], operator: 'selection' },
+      { name: 'BB', label: '布林带', params: [
+        { key: 'period', label: '周期', default: 20 },
+        { key: 'multiplier', label: '标准差倍数', default: 2.0 },
+      ], operator: 'selection' },
+      { name: 'VOLUME', label: '成交量', params: [], operator: 'comparison' },
+      { name: 'VOLUME_RATIO', label: '成交量倍数', params: [{ key: 'lookback', label: '参考根数', default: 5 }], operator: 'comparison' },
+      { name: 'ATR', label: 'ATR 平均真实波幅', params: [{ key: 'period', label: '周期', default: 14 }], operator: 'comparison' },
+      { name: 'ATR_CONDITION', label: 'ATR 条件判断', params: [
+        { key: 'period', label: '周期', default: 14 },
+        { key: 'avgPeriod', label: '平均周期', default: 50 },
+        { key: 'multiplier', label: '倍数', default: 1.2 },
+      ], operator: 'comparison' },
+      { name: 'ADX', label: 'ADX 趋势强度', params: [
+        { key: 'period', label: '周期', default: 14 },
+        { key: 'adxThreshold', label: 'ADX阈值', default: 20 },
+        { key: 'diThreshold', label: 'DI阈值', default: 25 },
+      ], operator: 'comparison' },
     ];
+  }
+
+  // 获取指标的比较操作符
+  getOperatorsForIndicator(indicatorName) {
+    const indicator = this.getSupportedIndicators().find(i => i.name === indicatorName);
+    if (!indicator) return [];
+
+    if (indicator.operator === 'selection') {
+      if (indicator.name === 'RSI_CROSS' || indicator.name === 'MACD_CROSS') {
+        return [
+          { value: 'golden_cross', label: '上穿/金叉' },
+          { value: 'cross_below', label: '下穿/死叉' },
+        ];
+      }
+      if (indicator.name === 'BB') {
+        return [
+          { value: 'upper', label: '上轨' },
+          { value: 'lower', label: '下轨' },
+          { value: 'middle', label: '中轨' },
+          { value: 'position', label: '价格位置(0-1)' },
+          { value: 'width', label: '带宽(%)' },
+        ];
+      }
+    }
+
+    return [
+      { value: '>', label: '大于' },
+      { value: '<', label: '小于' },
+      { value: '>=', label: '大于等于' },
+      { value: '<=', label: '小于等于' },
+    ];
+  }
+
+  // 根据条件列表构建需要请求的指标
+  buildIndicatorParams(conditions) {
+    const params = {};
+    if (!conditions || !Array.isArray(conditions)) return params;
+
+    for (const condition of conditions) {
+      const { indicator, params: condParams } = condition;
+      const period = condParams?.period || 20;
+
+      switch (indicator) {
+        case 'RSI':
+        case 'RSI_CROSS':
+          params.rsi = true;
+          break;
+        case 'EMA':
+        case 'PRICE_VS_EMA':
+        case 'BB':
+          params[`ema_${period}`] = true;
+          break;
+        case 'MACD':
+        case 'MACD_CROSS':
+          params.macd = true;
+          break;
+        case 'VOLUME':
+        case 'VOLUME_RATIO':
+          break;
+        case 'ATR':
+        case 'ATR_CONDITION':
+          params.atr = true;
+          break;
+        case 'ADX':
+          // ADX 需要 sync-indicator 支持，当前未实现
+          // params.adx = true;
+          // params.plus_di = true;
+          break;
+      }
+    }
+
+    return params;
   }
 
   // 获取支持的 K 线周期
