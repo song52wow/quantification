@@ -158,6 +158,12 @@ function TaskDetail() {
           <h3 className="mb-4">止盈止损</h3>
           <div className="info-grid">
             <div className="info-item">
+              <span className="info-label">模式</span>
+              <span className="info-value">
+                {task.tp_sl_mode === 'mode_b' ? '模式B：0.3%止损 + 3倍ATR动态止盈' : '模式A：0.2%止损 + 2倍ATR动态止盈'}
+              </span>
+            </div>
+            <div className="info-item">
               <span className="info-label">止盈</span>
               <span className="info-value">
                 {task.take_profit_enabled
@@ -210,8 +216,10 @@ function TaskDetail() {
                 <th>方向</th>
                 <th>价格</th>
                 <th>数量</th>
-                <th>止盈</th>
                 <th>止损</th>
+                <th>模式</th>
+                <th>动态止盈</th>
+                <th>平仓原因</th>
                 <th>状态</th>
                 <th>交易所订单号</th>
               </tr>
@@ -223,8 +231,10 @@ function TaskDetail() {
                   <td>{order.side === 'buy' ? '买入' : '卖出'}</td>
                   <td>{order.price || '市价'}</td>
                   <td>{order.quantity}</td>
-                  <td>{order.take_profit_price || '-'}</td>
-                  <td>{order.stop_loss_price || '-'}</td>
+                  <td>{order.initial_stop_loss ? order.initial_stop_loss.toFixed(2) : '-'}</td>
+                  <td>{order.tp_sl_mode === 'mode_b' ? '模式B' : '模式A'}</td>
+                  <td>{order.trailing_stop_price ? order.trailing_stop_price.toFixed(2) : '-'}</td>
+                  <td>{order.close_reason === 'stop_loss' ? '止损' : order.close_reason === 'trailing_profit' ? '动态止盈' : '-'}</td>
                   <td>{getOrderStatusBadge(order.status)}</td>
                   <td style={{ fontFamily: 'monospace', fontSize: 12 }}>{order.exchange_order_id || '-'}</td>
                 </tr>

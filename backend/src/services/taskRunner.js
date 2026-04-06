@@ -6,6 +6,9 @@ const IndicatorService = require('./indicator');
 const telegramService = require('./telegram');
 const CryptoJS = require('crypto-js');
 
+// 全局指标服务实例
+const indicatorService = new IndicatorService();
+
 // 解密 API Key
 function decrypt(ciphertext, key = 'quant-secret-key') {
   try {
@@ -39,27 +42,40 @@ function logTask(taskId, level, eventType, content, data = null) {
 }
 
 // 计算止盈止损价格
-function calculateTPSLPrices(task, currentPrice) {
+function calculateTPSLPrices(task, currentPrice, entryBarLow = null, atrValue = null) {
   let takeProfitPrice = null;
   let stopLossPrice = null;
+  const mode = task.tp_sl_mode || 'mode_a';
 
-  // 止盈计算
-  if (task.take_profit_enabled && task.take_profit_value) {
-    if (task.take_profit_type === 'percentage') {
-      const multiplier = task.side === 'buy' ? (1 + task.take_profit_value / 100) : (1 - task.take_profit_value / 100);
-      takeProfitPrice = currentPrice * multiplier;
-    } else {
-      takeProfitPrice = task.take_profit_value;
+  // 模式 A: 0.2% 止损 + 2ATR 动态止盈
+  // 模式 B: 0.3% 止损 + 3ATR 动态止盈
+  if (entryBarLow && atrValue) {
+    // 止损：入场 K 线最低点下方百分比
+    const stopLossPercent = mode === 'mode_a' ? 0.2 : 0.3;
+    stopLossPrice = entryBarLow * (1 - stopLossPercent / 100);
+
+    // 动态止盈使用 ATR，不设置固定价格（后续动态更新）
+    takeProfitPrice = null; // 通过 trailing_stop_price 字段动态管理
+  } else {
+    // 兼容旧的百分比模式
+    // 止盈计算
+    if (task.take_profit_enabled && task.take_profit_value) {
+      if (task.take_profit_type === 'percentage') {
+        const multiplier = task.side === 'buy' ? (1 + task.take_profit_value / 100) : (1 - task.take_profit_value / 100);
+        takeProfitPrice = currentPrice * multiplier;
+      } else {
+        takeProfitPrice = task.take_profit_value;
+      }
     }
-  }
 
-  // 止损计算
-  if (task.stop_loss_enabled && task.stop_loss_value) {
-    if (task.stop_loss_type === 'percentage') {
-      const multiplier = task.side === 'buy' ? (1 - task.stop_loss_value / 100) : (1 + task.stop_loss_value / 100);
-      stopLossPrice = currentPrice * multiplier;
-    } else {
-      stopLossPrice = task.stop_loss_value;
+    // 止损计算
+    if (task.stop_loss_enabled && task.stop_loss_value) {
+      if (task.stop_loss_type === 'percentage') {
+        const multiplier = task.side === 'buy' ? (1 - task.stop_loss_value / 100) : (1 + task.stop_loss_value / 100);
+        stopLossPrice = currentPrice * multiplier;
+      } else {
+        stopLossPrice = task.stop_loss_value;
+      }
     }
   }
 
@@ -436,7 +452,6 @@ async function executeTask(task) {
     return;
   }
 
-  const indicatorService = new IndicatorService();
   const okxService = new OKXService(apiKey);
 
   try {
@@ -471,8 +486,11 @@ async function executeTask(task) {
     const indicatorData = result.data;
     const latest = indicatorData[indicatorData.length - 1];
     const currentPrice = latest.close;
+    const entryBarLow = latest.low; // 入场 K 线最低点
+    const atrPeriod = task.strategy_config?.atrPeriod || 14;
+    const atrValue = latest[`atr_${atrPeriod}`]; // 获取 ATR 值
 
-    logTask(task.id, 'info', 'data', `Current price: ${currentPrice}`, { indicators: latest });
+    logTask(task.id, 'info', 'data', `Current price: ${currentPrice}, Entry low: ${entryBarLow}, ATR: ${atrValue}`, { indicators: latest });
 
     // 2. 检查防抖：避免重复下单
     const recentOrders = db.prepare(`
@@ -499,8 +517,8 @@ async function executeTask(task) {
     }
 
     // 4. 计算止盈止损价格
-    const { takeProfitPrice, stopLossPrice } = calculateTPSLPrices(task, currentPrice);
-    logTask(task.id, 'info', 'tp_sl', `Take profit: ${takeProfitPrice}, Stop loss: ${stopLossPrice}`);
+    const { takeProfitPrice, stopLossPrice } = calculateTPSLPrices(task, currentPrice, entryBarLow, atrValue);
+    logTask(task.id, 'info', 'tp_sl', `Mode: ${task.tp_sl_mode || 'mode_a'}, Stop loss: ${stopLossPrice}, ATR: ${atrValue}`);
 
     // 5. 计算订单数量
     const quantity = calculateQuantity(task, currentPrice);
@@ -542,17 +560,22 @@ async function executeTask(task) {
 
     // 8. 记录订单
     const orderId = uuidv4();
+    const mode = task.tp_sl_mode || 'mode_a';
+    const atrMultiplier = mode === 'mode_a' ? 2 : 3; // 动态止盈 ATR 倍数
+
     db.prepare(`
       INSERT INTO orders (
         id, task_id, exchange, symbol, side, order_type, price, quantity,
-        take_profit_price, stop_loss_price, exchange_order_id, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+        take_profit_price, stop_loss_price, tp_sl_mode, entry_bar_low,
+        initial_stop_loss, atr_value, trailing_stop_price, exchange_order_id, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
     `).run(
       orderId, task.id, task.exchange, task.symbol, task.side, task.order_type,
-      orderPrice, quantity, takeProfitPrice, stopLossPrice, orderResult.orderId
+      orderPrice, quantity, takeProfitPrice, stopLossPrice, mode,
+      entryBarLow, stopLossPrice, atrValue, null, orderResult.orderId
     );
 
-    logTask(task.id, 'success', 'order_placed', `Order placed: ${orderResult.orderId}`);
+    logTask(task.id, 'success', 'order_placed', `Order placed: ${orderResult.orderId}, TP/SL Mode: ${mode}, ATR×${atrMultiplier}`);
 
     // 发送 Telegram 通知
     await telegramService.sendTaskNotification(task, {
@@ -614,6 +637,7 @@ function startTaskScheduler() {
   cron.schedule('* * * * *', async () => {
     console.log('[Scheduler] Checking running tasks...');
 
+    // 1. 检查并执行运行中的任务信号
     const runningTasks = db.prepare(`
       SELECT * FROM tasks WHERE status = 'running'
     `).all();
@@ -627,7 +651,87 @@ function startTaskScheduler() {
         console.error(`Error executing task ${task.id}:`, error.message);
       }
     }
+
+    // 2. 检查持仓订单的止盈止损
+    await checkPendingOrders();
   });
+}
+
+// 检查持仓订单的止盈止损
+async function checkPendingOrders() {
+  const pendingOrders = db.prepare(`
+    SELECT * FROM orders WHERE status IN ('pending', 'filled')
+  `).all();
+
+  if (pendingOrders.length === 0) return;
+
+  console.log(`[CheckOrders] Checking ${pendingOrders.length} pending orders`);
+
+  // 获取最新行情
+  for (const order of pendingOrders) {
+    try {
+      const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(order.task_id);
+      if (!task) continue;
+
+      const result = await indicatorService.getIndicators(
+        order.exchange,
+        order.symbol,
+        task.interval || '1H',
+        1,
+        { atr: task.strategy_config?.atrPeriod || 14 }
+      );
+
+      if (!result.success || !result.data || result.data.length === 0) continue;
+
+      const latest = result.data[0];
+      const currentPrice = latest.close;
+      const atrValue = latest[`atr_${task.strategy_config?.atrPeriod || 14}`];
+      const mode = order.tp_sl_mode || 'mode_a';
+
+      let closeReason = null;
+
+      // 检查止损
+      if (order.initial_stop_loss && currentPrice <= order.initial_stop_loss) {
+        closeReason = 'stop_loss';
+      }
+      // 检查动态止盈
+      else if (order.trailing_stop_price && currentPrice <= order.trailing_stop_price) {
+        closeReason = 'trailing_profit';
+      }
+      // 更新动态止盈线
+      else if (atrValue && order.entry_bar_low) {
+        const atrMultiplier = mode === 'mode_a' ? 2 : 3;
+        const highestPrice = order.highest_price || currentPrice;
+        const newTrailingStop = highestPrice - atrValue * atrMultiplier;
+
+        // 只更新更高的止盈线（向有利方向移动）
+        if (!order.trailing_stop_price || newTrailingStop > order.trailing_stop_price) {
+          db.prepare(`
+            UPDATE orders SET trailing_stop_price = ?, highest_price = ?
+            WHERE id = ?
+          `).run(newTrailingStop, Math.max(highestPrice, currentPrice), order.id);
+
+          console.log(`[CheckOrders] Order ${order.id} trailing stop updated to ${newTrailingStop}`);
+        }
+      }
+
+      // 如果触发止盈或止损，执行平仓
+      if (closeReason) {
+        console.log(`[CheckOrders] Order ${order.id} triggered ${closeReason}, closing at ${currentPrice}`);
+
+        // 更新订单状态
+        db.prepare(`
+          UPDATE orders SET status = ?, close_reason = ?, updated_at = datetime('now')
+          WHERE id = ?
+        `).run('closed', closeReason, order.id);
+
+        // 记录日志
+        logTask(order.task_id, 'info', 'close_order', `触发${closeReason === 'stop_loss' ? '止损' : '动态止盈'}, 价格: ${currentPrice}`);
+      }
+    } catch (error) {
+      console.error(`[CheckOrders] Error checking order ${order.id}:`, error.message);
+    }
+  }
 }
 
 function stopTaskScheduler() {

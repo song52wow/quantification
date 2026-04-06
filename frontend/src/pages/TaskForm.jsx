@@ -47,6 +47,7 @@ function TaskForm() {
     stop_loss_enabled: false,
     stop_loss_type: 'percentage',
     stop_loss_value: '',
+    tp_sl_mode: 'mode_a', // 新增：止盈止损模式
     strategy_config: {
       conditions: [createCondition('RSI')],
       logic: 'AND',
@@ -607,6 +608,24 @@ function TaskForm() {
                   />
                 </div>
               )}
+            </div>
+          </div>
+
+          {/* 止盈止损模式选择 */}
+          <div className="card mt-4">
+            <h3 className="mb-4">止盈止损模式</h3>
+            <div className="form-group">
+              <select
+                className="select"
+                value={formData.tp_sl_mode}
+                onChange={e => handleChange('tp_sl_mode', e.target.value)}
+              >
+                <option value="mode_a">模式A：0.2%止损 + 2倍ATR动态止盈</option>
+                <option value="mode_b">模式B：0.3%止损 + 3倍ATR动态止盈</option>
+              </select>
+              <div className="form-help mt-2">
+                选择止盈止损策略。动态止盈会随价格向有利方向移动。
+              </div>
             </div>
           </div>
         </div>
