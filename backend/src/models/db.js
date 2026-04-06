@@ -13,10 +13,11 @@ function initDatabase() {
     CREATE TABLE IF NOT EXISTS api_keys (
       id TEXT PRIMARY KEY,
       exchange TEXT NOT NULL DEFAULT 'okx',
-      api_key TEXT NOT NULL,
-      secret_key TEXT NOT NULL,
+      api_key TEXT,
+      secret_key TEXT,
       passphrase TEXT,
       remark TEXT,
+      simulated INTEGER DEFAULT 0,
       is_active INTEGER DEFAULT 1,
       created_at TEXT DEFAULT (datetime('now')),
       updated_at TEXT DEFAULT (datetime('now'))

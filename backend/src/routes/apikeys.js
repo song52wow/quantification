@@ -57,23 +57,24 @@ router.get('/:id', (req, res) => {
 // 创建 API Key
 router.post('/', (req, res) => {
   try {
-    const { exchange, api_key, secret_key, passphrase, remark } = req.body;
+    const { exchange, api_key, secret_key, passphrase, remark, simulated } = req.body;
 
-    if (!api_key || !secret_key) {
+    // 模拟模式可以不需要真实的 API Key
+    if (!simulated && (!api_key || !secret_key)) {
       return res.status(400).json({ success: false, error: 'API Key 和 Secret Key 不能为空' });
     }
 
     const id = uuidv4();
 
     // 加密存储
-    const encryptedApiKey = encrypt(api_key);
-    const encryptedSecretKey = encrypt(secret_key);
+    const encryptedApiKey = api_key ? encrypt(api_key) : null;
+    const encryptedSecretKey = secret_key ? encrypt(secret_key) : null;
     const encryptedPassphrase = passphrase ? encrypt(passphrase) : null;
 
     db.prepare(`
-      INSERT INTO api_keys (id, exchange, api_key, secret_key, passphrase, remark)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(id, exchange || 'okx', encryptedApiKey, encryptedSecretKey, encryptedPassphrase, remark);
+      INSERT INTO api_keys (id, exchange, api_key, secret_key, passphrase, remark, simulated)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, exchange || 'okx', encryptedApiKey, encryptedSecretKey, encryptedPassphrase, remark, simulated ? 1 : 0);
 
     res.json({ success: true, data: { id } });
   } catch (error) {
@@ -84,7 +85,7 @@ router.post('/', (req, res) => {
 // 更新 API Key
 router.put('/:id', (req, res) => {
   try {
-    const { api_key, secret_key, passphrase, remark } = req.body;
+    const { api_key, secret_key, passphrase, remark, simulated } = req.body;
     const existing = db.prepare('SELECT * FROM api_keys WHERE id = ?').get(req.params.id);
 
     if (!existing) {
@@ -109,6 +110,10 @@ router.put('/:id', (req, res) => {
     if (remark !== undefined) {
       updates.push('remark = ?');
       values.push(remark);
+    }
+    if (simulated !== undefined) {
+      updates.push('simulated = ?');
+      values.push(simulated ? 1 : 0);
     }
 
     updates.push("updated_at = datetime('now')");

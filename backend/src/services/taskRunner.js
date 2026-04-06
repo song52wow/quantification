@@ -29,6 +29,7 @@ function getActiveApiKey() {
     secretKey: decrypt(row.secret_key),
     passphrase: row.passphrase ? decrypt(row.passphrase) : null,
     exchange: row.exchange,
+    simulated: row.simulated === 1,
   };
 }
 
