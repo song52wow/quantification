@@ -142,28 +142,36 @@ class IndicatorService {
       switch (indicator) {
         case 'RSI':
         case 'RSI_CROSS':
-          params.rsi = true;
+          // sync-indicator 格式: rsi=14
+          params.rsi = period;
           break;
         case 'EMA':
         case 'PRICE_VS_EMA':
+          // sync-indicator 格式: ema=20
+          params.ema = period;
+          break;
         case 'BB':
-          params[`ema_${period}`] = true;
+          // sync-indicator 格式: bollinger=20, 同时需要 ema
+          params.bollinger = period;
+          params.ema = period; // 布林带计算需要 EMA
           break;
         case 'MACD':
         case 'MACD_CROSS':
+          // sync-indicator 格式: macd=true
           params.macd = true;
           break;
         case 'VOLUME':
         case 'VOLUME_RATIO':
+          // volume 是默认返回的
           break;
         case 'ATR':
         case 'ATR_CONDITION':
-          params.atr = true;
+          // sync-indicator 格式: atr=14
+          params.atr = period;
           break;
         case 'ADX':
-          // ADX 需要 sync-indicator 支持，当前未实现
-          // params.adx = true;
-          // params.plus_di = true;
+          // sync-indicator 格式: adx=14
+          params.adx = period;
           break;
       }
     }
