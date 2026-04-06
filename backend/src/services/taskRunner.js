@@ -566,13 +566,13 @@ async function executeTask(task) {
 
     db.prepare(`
       INSERT INTO orders (
-        id, task_id, exchange, symbol, side, order_type, price, quantity,
+        id, task_id, exchange, symbol, side, order_type, price, quantity, amount,
         take_profit_price, stop_loss_price, tp_sl_mode, entry_bar_low,
         initial_stop_loss, atr_value, trailing_stop_price, exchange_order_id, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
     `).run(
       orderId, task.id, task.exchange, task.symbol, task.side, task.order_type,
-      orderPrice, quantity, takeProfitPrice, stopLossPrice, mode,
+      orderPrice, quantity, orderPrice * quantity, takeProfitPrice, stopLossPrice, mode,
       entryBarLow, stopLossPrice, atrValue, null, orderResult.orderId
     );
 
