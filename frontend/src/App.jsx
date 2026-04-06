@@ -3,6 +3,7 @@ import TaskList from './pages/TaskList';
 import TaskForm from './pages/TaskForm';
 import TaskDetail from './pages/TaskDetail';
 import ApiKeyConfig from './pages/ApiKeyConfig';
+import NotificationConfig from './pages/NotificationConfig';
 
 function App() {
   return (
@@ -12,6 +13,7 @@ function App() {
         <div className="flex gap-2">
           <Link to="/"><button className="btn btn-outline">任务列表</button></Link>
           <Link to="/apikeys"><button className="btn btn-outline">API 配置</button></Link>
+          <Link to="/notifications"><button className="btn btn-outline">通知配置</button></Link>
         </div>
       </nav>
       <Routes>
@@ -20,6 +22,7 @@ function App() {
         <Route path="/tasks/:id" element={<TaskDetail />} />
         <Route path="/tasks/:id/edit" element={<TaskForm />} />
         <Route path="/apikeys" element={<ApiKeyConfig />} />
+        <Route path="/notifications" element={<NotificationConfig />} />
       </Routes>
     </div>
   );

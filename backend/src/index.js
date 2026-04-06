@@ -7,6 +7,7 @@ const tasksRouter = require('./routes/tasks');
 const ordersRouter = require('./routes/orders');
 const apiKeysRouter = require('./routes/apikeys');
 const indicatorsRouter = require('./routes/indicators');
+const notificationRouter = require('./routes/notification');
 
 // 初始化数据库
 initDatabase();
@@ -23,6 +24,7 @@ app.use('/api/tasks', tasksRouter);
 app.use('/api/orders', ordersRouter);
 app.use('/api/apikeys', apiKeysRouter);
 app.use('/api/indicators', indicatorsRouter);
+app.use('/api/notification/telegram', notificationRouter);
 
 // 健康检查
 app.get('/api/health', (req, res) => {

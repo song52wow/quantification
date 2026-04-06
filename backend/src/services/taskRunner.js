@@ -3,6 +3,7 @@ const { v4: uuidv4 } = require('uuid');
 const { db } = require('../models/db');
 const OKXService = require('./okx');
 const IndicatorService = require('./indicator');
+const telegramService = require('./telegram');
 const CryptoJS = require('crypto-js');
 
 // 解密 API Key
@@ -553,6 +554,12 @@ async function executeTask(task) {
 
     logTask(task.id, 'success', 'order_placed', `Order placed: ${orderResult.orderId}`);
 
+    // 发送 Telegram 通知
+    await telegramService.sendTaskNotification(task, {
+      success: true,
+      orderId: orderResult.orderId,
+    });
+
     // 9. 更新任务状态
     db.prepare(`
       UPDATE tasks SET
@@ -565,6 +572,12 @@ async function executeTask(task) {
   } catch (error) {
     console.error(`Task ${task.id} error:`, error.message);
     logTask(task.id, 'error', 'execute', error.message);
+
+    // 发送 Telegram 通知（失败）
+    await telegramService.sendTaskNotification(task, {
+      success: false,
+      error: error.message,
+    });
 
     // 增加连续失败计数
     const currentFailures = (task.consecutive_failures || 0) + 1;

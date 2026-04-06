@@ -92,6 +92,19 @@ function initDatabase() {
     )
   `);
 
+  // Telegram 通知配置表
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS notification_config (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      telegram_enabled INTEGER DEFAULT 0,
+      telegram_channel_id TEXT,
+      telegram_bot_token TEXT,
+      last_test_result TEXT,
+      last_test_at TEXT,
+      updated_at TEXT DEFAULT (datetime('now'))
+    )
+  `);
+
   console.log('数据库初始化完成');
 }
 
