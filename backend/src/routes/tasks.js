@@ -59,6 +59,7 @@ router.post('/', (req, res) => {
       stop_loss_enabled = false,
       stop_loss_type = 'percentage',
       stop_loss_value,
+      tp_sl_mode = 'mode_a',
       strategy_config,
       risk_config,
     } = req.body;
