@@ -76,13 +76,14 @@ router.post('/', (req, res) => {
         price_type, price_value, quantity, amount,
         take_profit_enabled, take_profit_type, take_profit_value,
         stop_loss_enabled, stop_loss_type, stop_loss_value,
-        strategy_config, risk_config, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')
+        tp_sl_mode, strategy_config, risk_config, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')
     `).run(
       id, name, exchange, market_type, symbol, interval, side, order_type,
       price_type, price_value, quantity, amount,
       take_profit_enabled ? 1 : 0, take_profit_type, take_profit_value,
       stop_loss_enabled ? 1 : 0, stop_loss_type, stop_loss_value,
+      tp_sl_mode || 'mode_a',
       strategy_config ? JSON.stringify(strategy_config) : null,
       risk_config ? JSON.stringify(risk_config) : null
     );
@@ -117,6 +118,7 @@ router.put('/:id', (req, res) => {
       stop_loss_enabled,
       stop_loss_type,
       stop_loss_value,
+      tp_sl_mode,
       strategy_config,
       risk_config,
       status,
@@ -140,6 +142,7 @@ router.put('/:id', (req, res) => {
     if (stop_loss_enabled !== undefined) { updates.push('stop_loss_enabled = ?'); values.push(stop_loss_enabled ? 1 : 0); }
     if (stop_loss_type !== undefined) { updates.push('stop_loss_type = ?'); values.push(stop_loss_type); }
     if (stop_loss_value !== undefined) { updates.push('stop_loss_value = ?'); values.push(stop_loss_value); }
+    if (tp_sl_mode !== undefined) { updates.push('tp_sl_mode = ?'); values.push(tp_sl_mode); }
     if (strategy_config !== undefined) { updates.push('strategy_config = ?'); values.push(JSON.stringify(strategy_config)); }
     if (risk_config !== undefined) { updates.push('risk_config = ?'); values.push(JSON.stringify(risk_config)); }
     if (status !== undefined) { updates.push('status = ?'); values.push(status); }
