@@ -309,6 +309,8 @@ function evaluateCondition(condition, indicators, currentPrice) {
     case '<': result = indicatorValue < value; break;
     case '>=': result = indicatorValue >= value; break;
     case '<=': result = indicatorValue <= value; break;
+    case '=': result = indicatorValue === value; break;
+    case '!=': result = indicatorValue !== value; break;
     default: return { valid: false, reason: `Invalid operator: ${operator}` };
   }
 

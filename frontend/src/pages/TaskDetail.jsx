@@ -198,7 +198,7 @@ function TaskDetail() {
       <div className="card mt-4">
         <h3 className="mb-4">策略配置</h3>
         {task.strategy_config ? (
-          <pre className="code-block">{JSON.stringify(JSON.parse(task.strategy_config), null, 2)}</pre>
+          <pre className="code-block">{JSON.stringify(typeof task.strategy_config === 'string' ? JSON.parse(task.strategy_config) : task.strategy_config, null, 2)}</pre>
         ) : (
           <p className="text-gray">未配置策略</p>
         )}

@@ -12,7 +12,7 @@ function App() {
         <h1>量化交易系统</h1>
         <div className="flex gap-2">
           <Link to="/"><button className="btn btn-outline">任务列表</button></Link>
-          <Link to="/apikeys"><button className="btn btn-outline">API 配置</button></Link>
+          <Link to="/settings"><button className="btn btn-outline">API 配置</button></Link>
           <Link to="/notifications"><button className="btn btn-outline">通知配置</button></Link>
         </div>
       </nav>
@@ -21,7 +21,7 @@ function App() {
         <Route path="/tasks/new" element={<TaskForm />} />
         <Route path="/tasks/:id" element={<TaskDetail />} />
         <Route path="/tasks/:id/edit" element={<TaskForm />} />
-        <Route path="/apikeys" element={<ApiKeyConfig />} />
+        <Route path="/settings" element={<ApiKeyConfig />} />
         <Route path="/notifications" element={<NotificationConfig />} />
       </Routes>
     </div>
