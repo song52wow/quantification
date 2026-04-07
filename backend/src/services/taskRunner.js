@@ -120,10 +120,10 @@ function evaluateCondition(condition, indicators, currentPrice) {
       const crossBelow = prevRSI > threshold && currentRSI <= threshold;
 
       if (value === 'golden_cross') {
-        return { valid: true, result: crossAbove, display: `RSI 上穿 ${threshold} (当前:${currentRSI.toFixed(2)},之前:${prevRSI.toFixed(2)})` };
+        return { valid: true, result: crossAbove, indicatorValue: currentRSI, display: `RSI 上穿 ${threshold} (当前:${currentRSI.toFixed(2)},之前:${prevRSI.toFixed(2)})` };
       }
       if (value === 'cross_below') {
-        return { valid: true, result: crossBelow, display: `RSI 下穿 ${threshold} (当前:${currentRSI.toFixed(2)},之前:${prevRSI.toFixed(2)})` };
+        return { valid: true, result: crossBelow, indicatorValue: currentRSI, display: `RSI 下穿 ${threshold} (当前:${currentRSI.toFixed(2)},之前:${prevRSI.toFixed(2)})` };
       }
       return { valid: false, reason: 'Invalid RSI cross type' };
     }
@@ -163,8 +163,8 @@ function evaluateCondition(condition, indicators, currentPrice) {
       const crossAbove = prevMacd <= prevSignal && macd > signal;
       const crossBelow = prevMacd >= prevSignal && macd < signal;
 
-      if (value === 'golden_cross') return { valid: true, result: crossAbove, display: crossAbove ? 'MACD 金叉' : 'MACD 未金叉' };
-      if (value === 'cross_below') return { valid: true, result: crossBelow, display: crossBelow ? 'MACD 死叉' : 'MACD 未死叉' };
+      if (value === 'golden_cross') return { valid: true, result: crossAbove, indicatorValue: macd - signal, display: crossAbove ? 'MACD 金叉' : 'MACD 未金叉' };
+      if (value === 'cross_below') return { valid: true, result: crossBelow, indicatorValue: macd - signal, display: crossBelow ? 'MACD 死叉' : 'MACD 未死叉' };
       return { valid: false, reason: 'Invalid MACD cross type' };
     }
     // 成交量
@@ -221,6 +221,7 @@ function evaluateCondition(condition, indicators, currentPrice) {
       return {
         valid: true,
         result,
+        indicatorValue: currentATR,
         display: `ATR ${currentATR?.toFixed(2)} ${result ? '<' : '>='} 平均×${value} (${threshold?.toFixed(2)})`
       };
     }
@@ -280,7 +281,7 @@ function evaluateCondition(condition, indicators, currentPrice) {
 
       // 如果 ADX 数据不可用，跳过该条件（返回 valid: true, result: false）
       if (adx === undefined && plusDI === undefined) {
-        return { valid: true, result: false, display: `ADX 数据不可用 (sync-indicator 未提供)` };
+        return { valid: true, result: false, indicatorValue: null, display: `ADX 数据不可用 (sync-indicator 未提供)` };
       }
 
       const adxThreshold = params?.adxThreshold || 20;
@@ -290,6 +291,7 @@ function evaluateCondition(condition, indicators, currentPrice) {
       return {
         valid: true,
         result,
+        indicatorValue: adx,
         display: `ADX ${adx?.toFixed(2)} > ${adxThreshold} 且 +DI ${plusDI?.toFixed(2)} > ${diThreshold}`
       };
     }
@@ -313,6 +315,7 @@ function evaluateCondition(condition, indicators, currentPrice) {
   return {
     valid: true,
     result,
+    indicatorValue,
     display: displayValue ? `${indicator} ${operator} ${value} (${displayValue})` : `${indicator} ${operator} ${value}`
   };
 }
@@ -340,7 +343,7 @@ function evaluateStrategy(task, indicators, currentPrice) {
       const evalResult = evaluateCondition(condition, indicators, currentPrice);
 
       if (!evalResult.valid) {
-        return { triggered: false, reason: evalResult.reason };
+        return { triggered: false, reason: evalResult.reason, conditionDetails: [] };
       }
 
       results.push(evalResult);
@@ -355,7 +358,16 @@ function evaluateStrategy(task, indicators, currentPrice) {
 
     const reason = results.map(r => r.display).join(` ${logic} `);
 
-    return { triggered, reason: triggered ? reason : 'Conditions not met' };
+    // 构建结构化条件详情
+    const conditionDetails = config.conditions.map((condition, i) => ({
+      indicator: condition.indicator,
+      operator: condition.operator || '=',
+      threshold: condition.value,
+      actualValue: results[i]?.indicatorValue ?? null,
+      matched: results[i]?.result ?? false,
+    }));
+
+    return { triggered, reason: triggered ? reason : 'Conditions not met', conditionDetails, logic };
   }
 
   // 兼容旧格式
@@ -427,7 +439,7 @@ function evaluateStrategy(task, indicators, currentPrice) {
     }
   }
 
-  return { triggered: false, reason: 'Conditions not met' };
+  return { triggered: false, reason: 'Conditions not met', conditionDetails: [] };
 }
 
 // 计算订单数量
@@ -506,7 +518,28 @@ async function executeTask(task) {
 
     // 3. 评估策略
     const signal = evaluateStrategy(task, indicatorData, currentPrice);
-    logTask(task.id, 'info', 'signal', signal.reason, { triggered: signal.triggered });
+    const conditionDetails = signal.conditionDetails || [];
+    const logic = signal.logic || 'AND';
+    logTask(task.id, 'info', 'signal', signal.reason, {
+      triggered: signal.triggered,
+      conditions: conditionDetails,
+      logic,
+      currentPrice,
+    });
+
+    // 获取通知级别
+    const notifyConfig = telegramService.loadConfig();
+    const notifyLevel = notifyConfig.notifyLevel || 'signal';
+
+    // always 级别：每次评估都发 Telegram 通知
+    if (notifyLevel === 'always') {
+      await telegramService.sendLogNotification(task, {
+        conditions: conditionDetails,
+        triggered: signal.triggered,
+        logic,
+        currentPrice,
+      });
+    }
 
     if (!signal.triggered) {
       // 更新任务状态
@@ -515,6 +548,16 @@ async function executeTask(task) {
         WHERE id = ?
       `).run(signal.reason, task.id);
       return;
+    }
+
+    // signal 级别：信号触发时发 Telegram 通知（always 已在上面发过）
+    if (notifyLevel === 'signal') {
+      await telegramService.sendLogNotification(task, {
+        conditions: conditionDetails,
+        triggered: true,
+        logic,
+        currentPrice,
+      });
     }
 
     // 4. 计算止盈止损价格
@@ -583,6 +626,21 @@ async function executeTask(task) {
       success: true,
       orderId: orderResult.orderId,
     });
+
+    // 下单详情日志通知（order 级别及以上的通知）
+    if (notifyLevel === 'order' || notifyLevel === 'always') {
+      await telegramService.sendLogNotification(task, {
+        conditions: conditionDetails,
+        triggered: true,
+        logic,
+        currentPrice,
+        stopLossPrice,
+        takeProfitPrice,
+        atrValue,
+        tpSlMode: mode,
+        orderId: orderResult.orderId,
+      });
+    }
 
     // 9. 更新任务状态
     db.prepare(`
@@ -728,6 +786,22 @@ async function checkPendingOrders() {
 
         // 记录日志
         logTask(order.task_id, 'info', 'close_order', `触发${closeReason === 'stop_loss' ? '止损' : '动态止盈'}, 价格: ${currentPrice}`);
+
+        // 平仓 Telegram 通知
+        const notifyConfig = telegramService.loadConfig();
+        const notifyLevel = notifyConfig.notifyLevel || 'signal';
+        if (notifyLevel === 'order' || notifyLevel === 'always') {
+          await telegramService.sendLogNotification(task, {
+            conditions: [],
+            triggered: false,
+            logic: '',
+            currentPrice,
+            closeReason,
+            closePrice: currentPrice,
+            stopLossPrice: order.initial_stop_loss,
+            tpSlMode: mode,
+          });
+        }
       }
     } catch (error) {
       console.error(`[CheckOrders] Error checking order ${order.id}:`, error.message);

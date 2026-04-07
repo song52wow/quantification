@@ -113,6 +113,13 @@ function initDatabase() {
     )
   `);
 
+  // 兼容已有数据库：添加 notify_level 列
+  try {
+    db.exec(`ALTER TABLE notification_config ADD COLUMN notify_level TEXT DEFAULT 'signal'`);
+  } catch (e) {
+    // 列已存在时忽略
+  }
+
   console.log('数据库初始化完成');
 }
 

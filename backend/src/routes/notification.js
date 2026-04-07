@@ -15,13 +15,13 @@ router.get('/config', (req, res) => {
 // 保存 Telegram 通知配置
 router.post('/config', (req, res) => {
   try {
-    const { enabled, channelId } = req.body;
+    const { enabled, channelId, notifyLevel } = req.body;
 
     if (enabled && !channelId) {
       return res.status(400).json({ success: false, error: '启用时必须填写频道 ID' });
     }
 
-    const config = telegramService.saveConfig(enabled, channelId);
+    const config = telegramService.saveConfig(enabled, channelId, notifyLevel);
     res.json({ success: true, data: config });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });

@@ -78,7 +78,7 @@ router.post('/', (req, res) => {
         take_profit_enabled, take_profit_type, take_profit_value,
         stop_loss_enabled, stop_loss_type, stop_loss_value,
         tp_sl_mode, strategy_config, risk_config, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')
     `).run(
       id, name, exchange, market_type, symbol, interval, side, order_type,
       price_type, price_value, quantity, amount,

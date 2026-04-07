@@ -4,7 +4,7 @@ import axios from 'axios';
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
 export default function NotificationConfig() {
-  const [config, setConfig] = useState({ enabled: false, channelId: '', lastTestResult: '', lastTestAt: '' });
+  const [config, setConfig] = useState({ enabled: false, channelId: '', notifyLevel: 'signal', lastTestResult: '', lastTestAt: '' });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -32,6 +32,7 @@ export default function NotificationConfig() {
       const res = await axios.post(`${API_URL}/api/notification/telegram/config`, {
         enabled: config.enabled,
         channelId: config.channelId,
+        notifyLevel: config.notifyLevel,
       });
       if (res.data.success) {
         setMessage('配置已保存');
@@ -97,6 +98,23 @@ export default function NotificationConfig() {
         />
         <div className="form-help">
           频道 ID 格式为数字（可带负号），话题格式：频道ID/话题ID
+        </div>
+      </div>
+
+      <div className="form-group">
+        <label className="form-label">通知级别</label>
+        <select
+          className="input"
+          value={config.notifyLevel}
+          onChange={e => setConfig({ ...config, notifyLevel: e.target.value })}
+          disabled={!config.enabled}
+        >
+          <option value="always">每次执行都通知（含策略评估详情）</option>
+          <option value="signal">仅信号触发时通知</option>
+          <option value="order">触发 + 下单 + 平仓时通知</option>
+        </select>
+        <div className="form-help">
+          控制 Telegram 日志通知的频率，详情包含具体指标数值和策略匹配情况
         </div>
       </div>
 
