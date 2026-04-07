@@ -1,15 +1,24 @@
 const Database = require('better-sqlite3');
 const path = require('path');
 
-const dbPath = path.join(__dirname, '../../data/quantification.db');
-const db = new Database(dbPath);
+const defaultDbPath = path.join(__dirname, '../../data/quantification.db');
 
-// 启用外键
-db.pragma('journal_mode = WAL');
+function createDb(customPath) {
+  const database = new Database(customPath || defaultDbPath);
+  database.pragma('journal_mode = WAL');
+  return database;
+}
 
-function initDatabase() {
+let db = createDb();
+
+function setDb(newDb) {
+  db = newDb;
+}
+
+function initDatabase(targetDb) {
+  const d = targetDb || db;
   // API Keys 表
-  db.exec(`
+  d.exec(`
     CREATE TABLE IF NOT EXISTS api_keys (
       id TEXT PRIMARY KEY,
       exchange TEXT NOT NULL DEFAULT 'okx',
@@ -25,7 +34,7 @@ function initDatabase() {
   `);
 
   // 任务表
-  db.exec(`
+  d.exec(`
     CREATE TABLE IF NOT EXISTS tasks (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -58,7 +67,7 @@ function initDatabase() {
   `);
 
   // 订单表
-  db.exec(`
+  d.exec(`
     CREATE TABLE IF NOT EXISTS orders (
       id TEXT PRIMARY KEY,
       task_id TEXT,
@@ -76,6 +85,7 @@ function initDatabase() {
       initial_stop_loss REAL,
       atr_value REAL,
       trailing_stop_price REAL,
+      highest_price REAL,
       close_reason TEXT,
       exchange_order_id TEXT,
       status TEXT NOT NULL,
@@ -87,7 +97,7 @@ function initDatabase() {
   `);
 
   // 任务日志表
-  db.exec(`
+  d.exec(`
     CREATE TABLE IF NOT EXISTS task_logs (
       id TEXT PRIMARY KEY,
       task_id TEXT,
@@ -101,7 +111,7 @@ function initDatabase() {
   `);
 
   // Telegram 通知配置表
-  db.exec(`
+  d.exec(`
     CREATE TABLE IF NOT EXISTS notification_config (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       telegram_enabled INTEGER DEFAULT 0,
@@ -115,7 +125,7 @@ function initDatabase() {
 
   // 兼容已有数据库：添加 notify_level 列
   try {
-    db.exec(`ALTER TABLE notification_config ADD COLUMN notify_level TEXT DEFAULT 'signal'`);
+    d.exec(`ALTER TABLE notification_config ADD COLUMN notify_level TEXT DEFAULT 'signal'`);
   } catch (e) {
     // 列已存在时忽略
   }
@@ -123,4 +133,9 @@ function initDatabase() {
   console.log('数据库初始化完成');
 }
 
-module.exports = { db, initDatabase };
+module.exports = {
+  get db() { return db; },
+  initDatabase,
+  createDb,
+  setDb,
+};

@@ -1,6 +1,6 @@
 const cron = require('node-cron');
 const { v4: uuidv4 } = require('uuid');
-const { db } = require('../models/db');
+const dbModule = require('../models/db');
 const OKXService = require('./okx');
 const IndicatorService = require('./indicator');
 const telegramService = require('./telegram');
@@ -21,7 +21,7 @@ function decrypt(ciphertext, key = 'quant-secret-key') {
 
 // 获取激活的 API Key
 function getActiveApiKey() {
-  const row = db.prepare('SELECT * FROM api_keys WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1').get();
+  const row = dbModule.db.prepare('SELECT * FROM api_keys WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1').get();
   if (!row) return null;
 
   return {
@@ -36,7 +36,7 @@ function getActiveApiKey() {
 // 记录日志
 function logTask(taskId, level, eventType, content, data = null) {
   const id = uuidv4();
-  db.prepare(`
+  dbModule.db.prepare(`
     INSERT INTO task_logs (id, task_id, level, event_type, content, data)
     VALUES (?, ?, ?, ?, ?, ?)
   `).run(id, taskId, level, eventType, content, data ? JSON.stringify(data) : null);
@@ -326,7 +326,9 @@ function evaluateStrategy(task, indicators, currentPrice) {
     return { triggered: false, reason: 'No strategy configured' };
   }
 
-  const config = task.strategy_config;
+  const config = typeof task.strategy_config === 'string'
+    ? JSON.parse(task.strategy_config)
+    : task.strategy_config;
   const latest = indicators[indicators.length - 1];
   const prev = indicators.length > 1 ? indicators[indicators.length - 2] : null;
 
@@ -506,7 +508,7 @@ async function executeTask(task) {
     logTask(task.id, 'info', 'data', `Current price: ${currentPrice}, Entry low: ${entryBarLow}, ATR: ${atrValue}`, { indicators: latest });
 
     // 2. 检查防抖：避免重复下单
-    const recentOrders = db.prepare(`
+    const recentOrders = dbModule.db.prepare(`
       SELECT * FROM orders WHERE task_id = ? AND status IN ('pending', 'filled')
       AND created_at > datetime('now', '-5 minutes')
     `).all(task.id);
@@ -543,7 +545,7 @@ async function executeTask(task) {
 
     if (!signal.triggered) {
       // 更新任务状态
-      db.prepare(`
+      dbModule.db.prepare(`
         UPDATE tasks SET last_run_at = datetime('now'), last_signal = ?, consecutive_failures = 0
         WHERE id = ?
       `).run(signal.reason, task.id);
@@ -607,12 +609,12 @@ async function executeTask(task) {
     const mode = task.tp_sl_mode || 'mode_a';
     const atrMultiplier = mode === 'mode_a' ? 2 : 3; // 动态止盈 ATR 倍数
 
-    db.prepare(`
+    dbModule.db.prepare(`
       INSERT INTO orders (
         id, task_id, exchange, symbol, side, order_type, price, quantity, amount,
         take_profit_price, stop_loss_price, tp_sl_mode, entry_bar_low,
         initial_stop_loss, atr_value, trailing_stop_price, exchange_order_id, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
     `).run(
       orderId, task.id, task.exchange, task.symbol, task.side, task.order_type,
       orderPrice, quantity, orderPrice * quantity, takeProfitPrice, stopLossPrice, mode,
@@ -643,7 +645,7 @@ async function executeTask(task) {
     }
 
     // 9. 更新任务状态
-    db.prepare(`
+    dbModule.db.prepare(`
       UPDATE tasks SET
         last_run_at = datetime('now'),
         last_signal = ?,
@@ -665,7 +667,7 @@ async function executeTask(task) {
     const currentFailures = (task.consecutive_failures || 0) + 1;
     const newStatus = currentFailures >= 5 ? 'error' : 'running';
 
-    db.prepare(`
+    dbModule.db.prepare(`
       UPDATE tasks SET
         last_run_at = datetime('now'),
         consecutive_failures = ?,
@@ -697,7 +699,7 @@ function startTaskScheduler() {
     console.log('[Scheduler] Checking running tasks...');
 
     // 1. 检查并执行运行中的任务信号
-    const runningTasks = db.prepare(`
+    const runningTasks = dbModule.db.prepare(`
       SELECT * FROM tasks WHERE status = 'running'
     `).all();
 
@@ -718,7 +720,7 @@ function startTaskScheduler() {
 
 // 检查持仓订单的止盈止损
 async function checkPendingOrders() {
-  const pendingOrders = db.prepare(`
+  const pendingOrders = dbModule.db.prepare(`
     SELECT * FROM orders WHERE status IN ('pending', 'filled')
   `).all();
 
@@ -729,7 +731,7 @@ async function checkPendingOrders() {
   // 获取最新行情
   for (const order of pendingOrders) {
     try {
-      const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(order.task_id);
+      const task = dbModule.db.prepare('SELECT * FROM tasks WHERE id = ?').get(order.task_id);
       if (!task) continue;
 
       const result = await indicatorService.getIndicators(
@@ -765,7 +767,7 @@ async function checkPendingOrders() {
 
         // 只更新更高的止盈线（向有利方向移动）
         if (!order.trailing_stop_price || newTrailingStop > order.trailing_stop_price) {
-          db.prepare(`
+          dbModule.db.prepare(`
             UPDATE orders SET trailing_stop_price = ?, highest_price = ?
             WHERE id = ?
           `).run(newTrailingStop, Math.max(highestPrice, currentPrice), order.id);
@@ -779,7 +781,7 @@ async function checkPendingOrders() {
         console.log(`[CheckOrders] Order ${order.id} triggered ${closeReason}, closing at ${currentPrice}`);
 
         // 更新订单状态
-        db.prepare(`
+        dbModule.db.prepare(`
           UPDATE orders SET status = ?, close_reason = ?, updated_at = datetime('now')
           WHERE id = ?
         `).run('closed', closeReason, order.id);
@@ -814,4 +816,13 @@ function stopTaskScheduler() {
   console.log('Task scheduler stopped');
 }
 
-module.exports = { startTaskScheduler, stopTaskScheduler, executeTask };
+module.exports = {
+  startTaskScheduler,
+  stopTaskScheduler,
+  executeTask,
+  evaluateCondition,
+  evaluateStrategy,
+  calculateTPSLPrices,
+  calculateQuantity,
+  checkPendingOrders,
+};

@@ -13,7 +13,7 @@ class OKXService {
   // 生成签名
   _sign(timestamp, method, requestPath, body = '') {
     const message = timestamp + method + requestPath + body;
-    const signature = CryptoJS.HmacSHA256(message, this.secretKey).toString('base64');
+    const signature = CryptoJS.enc.Base64.stringify(CryptoJS.HmacSHA256(message, this.secretKey));
     return signature;
   }
 
