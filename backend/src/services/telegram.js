@@ -116,31 +116,56 @@ class TelegramService {
       );
 
       if (response.data.ok) {
-        // 保存测试结果
-        db.prepare(`
-          UPDATE notification_config
-          SET last_test_result = ?, last_test_at = datetime('now')
-          WHERE id = 1
-        `).run('success');
+        // 保存测试结果（确保配置行存在）
+        const existing = db.prepare('SELECT id FROM notification_config WHERE id = 1').get();
+        if (existing) {
+          db.prepare(`
+            UPDATE notification_config
+            SET last_test_result = ?, last_test_at = datetime('now')
+            WHERE id = 1
+          `).run('success');
+        } else {
+          db.prepare(`
+            INSERT INTO notification_config (id, telegram_enabled, last_test_result, last_test_at)
+            VALUES (1, 0, 'success', datetime('now'))
+          `).run();
+        }
 
         return { success: true, message: '测试成功，频道可正常接收消息' };
       } else {
         const errorMsg = response.data.description || '未知错误';
-        db.prepare(`
-          UPDATE notification_config
-          SET last_test_result = ?, last_test_at = datetime('now')
-          WHERE id = 1
-        `).run(`failed: ${errorMsg}`);
+        const existing = db.prepare('SELECT id FROM notification_config WHERE id = 1').get();
+        if (existing) {
+          db.prepare(`
+            UPDATE notification_config
+            SET last_test_result = ?, last_test_at = datetime('now')
+            WHERE id = 1
+          `).run(`failed: ${errorMsg}`);
+        } else {
+          db.prepare(`
+            INSERT INTO notification_config (id, telegram_enabled, last_test_result, last_test_at)
+            VALUES (1, 0, ?, datetime('now'))
+          `).run(`failed: ${errorMsg}`);
+        }
 
         return { success: false, message: this.formatError(errorMsg) };
       }
     } catch (error) {
       const errorMsg = error.response?.data?.description || error.message;
-      db.prepare(`
-        UPDATE notification_config
-        SET last_test_result = ?, last_test_at = datetime('now')
-        WHERE id = 1
-      `).run(`failed: ${errorMsg}`);
+      // 保存测试结果（确保配置行存在）
+      const existing = db.prepare('SELECT id FROM notification_config WHERE id = 1').get();
+      if (existing) {
+        db.prepare(`
+          UPDATE notification_config
+          SET last_test_result = ?, last_test_at = datetime('now')
+          WHERE id = 1
+        `).run(`failed: ${errorMsg}`);
+      } else {
+        db.prepare(`
+          INSERT INTO notification_config (id, telegram_enabled, last_test_result, last_test_at)
+          VALUES (1, 0, ?, datetime('now'))
+        `).run(`failed: ${errorMsg}`);
+      }
 
       return { success: false, message: this.formatError(errorMsg) };
     }

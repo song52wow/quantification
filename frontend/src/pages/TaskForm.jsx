@@ -119,12 +119,13 @@ function TaskForm() {
             logic: 'AND',
           };
         } else if (indicator === 'MACD') {
-          // MACD 转换为金叉/死叉（保持原逻辑，由 task.side 决定触发方向）
+          // MACD 转换为金叉/死叉（根据 task.side 决定触发方向）
+          const crossType = task.side === 'sell' ? 'cross_below' : 'golden_cross';
           strategyConfig = {
             conditions: [{
               indicator: 'MACD_CROSS',
               operator: '=',
-              value: 'golden_cross',
+              value: crossType,
               params: {}
             }],
             logic: 'AND',
@@ -219,11 +220,20 @@ function TaskForm() {
     setLoading(true);
 
     try {
+      const hasQuantity = formData.quantity && parseFloat(formData.quantity) > 0;
+      const hasAmount = formData.amount && parseFloat(formData.amount) > 0;
+
+      if (!hasQuantity && !hasAmount) {
+        alert('请至少填写"下单数量"或"下单金额"其中之一');
+        setLoading(false);
+        return;
+      }
+
       const data = {
         ...formData,
         price_value: formData.price_value ? parseFloat(formData.price_value) : null,
-        quantity: formData.quantity ? parseFloat(formData.quantity) : null,
-        amount: formData.amount ? parseFloat(formData.amount) : null,
+        quantity: hasQuantity ? parseFloat(formData.quantity) : null,
+        amount: hasAmount ? parseFloat(formData.amount) : null,
         take_profit_value: formData.take_profit_value ? parseFloat(formData.take_profit_value) : null,
         stop_loss_value: formData.stop_loss_value ? parseFloat(formData.stop_loss_value) : null,
       };

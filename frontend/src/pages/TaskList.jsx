@@ -35,7 +35,7 @@ function TaskList() {
       await taskApi.pause(id);
       fetchTasks();
     } catch (error) {
-      alert('暂停失败');
+      alert(error.response?.data?.error || '暂停失败');
     }
   };
 
@@ -44,7 +44,7 @@ function TaskList() {
       await taskApi.stop(id);
       fetchTasks();
     } catch (error) {
-      alert('停止失败');
+      alert(error.response?.data?.error || '停止失败');
     }
   };
 
@@ -54,7 +54,7 @@ function TaskList() {
       await taskApi.delete(id);
       fetchTasks();
     } catch (error) {
-      alert('删除失败');
+      alert(error.response?.data?.error || '删除失败');
     }
   };
 

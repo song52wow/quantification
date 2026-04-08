@@ -127,13 +127,13 @@ class OKXService {
   }
 
   // 市价买入
-  async marketBuy(symbol, quantity) {
-    return this.placeOrder(symbol, 'buy', 'market', null, quantity);
+  async marketBuy(symbol, quantity, takeProfitPrice = null, stopLossPrice = null) {
+    return this.placeOrder(symbol, 'buy', 'market', null, quantity, takeProfitPrice, stopLossPrice);
   }
 
   // 市价卖出
-  async marketSell(symbol, quantity) {
-    return this.placeOrder(symbol, 'sell', 'market', null, quantity);
+  async marketSell(symbol, quantity, takeProfitPrice = null, stopLossPrice = null) {
+    return this.placeOrder(symbol, 'sell', 'market', null, quantity, takeProfitPrice, stopLossPrice);
   }
 
   // 限价买入

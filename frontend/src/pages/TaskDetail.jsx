@@ -47,7 +47,7 @@ function TaskDetail() {
       await taskApi.pause(id);
       fetchData();
     } catch (error) {
-      alert('暂停失败');
+      alert(error.response?.data?.error || '暂停失败');
     }
   };
 
@@ -56,7 +56,7 @@ function TaskDetail() {
       await taskApi.stop(id);
       fetchData();
     } catch (error) {
-      alert('停止失败');
+      alert(error.response?.data?.error || '停止失败');
     }
   };
 

@@ -140,6 +140,11 @@ router.delete('/:id', (req, res) => {
 // 设置激活的 API Key
 router.post('/:id/activate', (req, res) => {
   try {
+    // 先检查目标 Key 是否存在
+    const target = db.prepare('SELECT id FROM api_keys WHERE id = ?').get(req.params.id);
+    if (!target) {
+      return res.status(404).json({ success: false, error: 'API Key 不存在' });
+    }
     // 先取消所有激活状态
     db.prepare('UPDATE api_keys SET is_active = 0').run();
     // 激活指定 Key
@@ -164,7 +169,7 @@ router.post('/test', (req, res) => {
       return res.status(400).json({ success: false, error: 'API Key 和 Secret Key 不能为空' });
     }
 
-    const okxService = new OKXService({ api_key, secret_key, passphrase, simulated: false });
+    const okxService = new OKXService({ apiKey: api_key, secretKey: secret_key, passphrase, simulated: false });
 
     okxService.testConnection().then(result => {
       res.json(result);
@@ -176,26 +181,7 @@ router.post('/test', (req, res) => {
   }
 });
 
-// 获取当前激活的 API Key 明文（内部使用）
-router.get('/active/credentials', (req, res) => {
-  try {
-    const key = getActiveApiKey();
-    if (!key) {
-      return res.status(404).json({ success: false, error: '未配置 API Key' });
-    }
-
-    res.json({
-      success: true,
-      data: {
-        apiKey: decrypt(key.api_key),
-        secretKey: decrypt(key.secret_key),
-        passphrase: key.passphrase ? decrypt(key.passphrase) : null,
-        exchange: key.exchange,
-      }
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
+// 获取当前激活的 API Key 凭证（仅供进程内部使用，不暴露 HTTP）
+// 注意：已移除 /active/credentials HTTP 端点，避免明文凭证泄露风险
 
 module.exports = router;

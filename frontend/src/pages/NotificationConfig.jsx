@@ -1,7 +1,5 @@
 import { useState, useEffect } from 'react';
-import axios from 'axios';
-
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000';
+import api from '../services/api';
 
 export default function NotificationConfig() {
   const [config, setConfig] = useState({ enabled: false, channelId: '', notifyLevel: 'signal', lastTestResult: '', lastTestAt: '' });
@@ -13,7 +11,7 @@ export default function NotificationConfig() {
 
   // 加载配置
   useEffect(() => {
-    axios.get(`${API_URL}/api/notification/telegram/config`)
+    api.get('/notification/telegram/config')
       .then(res => {
         if (res.data.success) {
           setConfig(res.data.data);
@@ -29,7 +27,7 @@ export default function NotificationConfig() {
     setError('');
     setMessage('');
     try {
-      const res = await axios.post(`${API_URL}/api/notification/telegram/config`, {
+      const res = await api.post('/notification/telegram/config', {
         enabled: config.enabled,
         channelId: config.channelId,
         notifyLevel: config.notifyLevel,
@@ -55,7 +53,7 @@ export default function NotificationConfig() {
     setError('');
     setMessage('');
     try {
-      const res = await axios.post(`${API_URL}/api/notification/telegram/test`, {
+      const res = await api.post('/notification/telegram/test', {
         channelId: config.channelId,
       });
       if (res.data.success) {

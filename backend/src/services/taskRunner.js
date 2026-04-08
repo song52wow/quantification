@@ -156,7 +156,8 @@ function evaluateCondition(condition, indicators, currentPrice) {
       const prevMacd = prev?.macd;
       const prevSignal = prev?.macd_signal;
 
-      if (macd === undefined || signal === undefined || prevMacd === undefined || prevSignal === undefined) {
+      if (macd === undefined || signal === undefined || prevMacd === undefined || prevSignal === undefined
+          || Number.isNaN(macd) || Number.isNaN(signal) || Number.isNaN(prevMacd) || Number.isNaN(prevSignal)) {
         return { valid: false, reason: 'MACD data not available' };
       }
 
@@ -299,7 +300,7 @@ function evaluateCondition(condition, indicators, currentPrice) {
       return { valid: false, reason: `Unknown indicator: ${indicator}` };
   }
 
-  if (indicatorValue === null || indicatorValue === undefined) {
+  if (indicatorValue === null || indicatorValue === undefined || Number.isNaN(indicatorValue)) {
     return { valid: false, reason: `${indicator} data not available` };
   }
 
@@ -504,7 +505,7 @@ async function executeTask(task) {
     const latest = indicatorData[indicatorData.length - 1];
     const currentPrice = latest.close;
     const entryBarLow = latest.low; // 入场 K 线最低点
-    const atrPeriod = task.strategy_config?.atrPeriod || 14;
+    const atrPeriod = strategyConfig.atrPeriod || 14;
     const atrValue = latest[`atr_${atrPeriod}`]; // 获取 ATR 值
 
     logTask(task.id, 'info', 'data', `Current price: ${currentPrice}, Entry low: ${entryBarLow}, ATR: ${atrValue}`, { indicators: latest });
@@ -594,9 +595,9 @@ async function executeTask(task) {
     let orderResult;
     if (task.order_type === 'market') {
       if (task.side === 'buy') {
-        orderResult = await okxService.marketBuy(task.symbol, quantity);
+        orderResult = await okxService.marketBuy(task.symbol, quantity, takeProfitPrice, stopLossPrice);
       } else {
-        orderResult = await okxService.marketSell(task.symbol, quantity);
+        orderResult = await okxService.marketSell(task.symbol, quantity, takeProfitPrice, stopLossPrice);
       }
     } else {
       if (task.side === 'buy') {
@@ -722,33 +723,70 @@ function startTaskScheduler() {
 
 // 检查持仓订单的止盈止损
 async function checkPendingOrders() {
-  const pendingOrders = dbModule.db.prepare(`
-    SELECT * FROM orders WHERE status IN ('pending', 'filled')
+  // Fix #2: 只对已成交订单做止盈止损检查；pending 订单单独处理成交状态
+  const filledOrders = dbModule.db.prepare(`
+    SELECT * FROM orders WHERE status = 'filled'
   `).all();
 
-  if (pendingOrders.length === 0) return;
+  const pendingOrders = dbModule.db.prepare(`
+    SELECT * FROM orders WHERE status = 'pending'
+  `).all();
 
-  console.log(`[CheckOrders] Checking ${pendingOrders.length} pending orders`);
+  if (filledOrders.length === 0 && pendingOrders.length === 0) return;
 
-  // 获取最新行情
+  console.log(`[CheckOrders] Checking ${filledOrders.length} filled + ${pendingOrders.length} pending orders`);
+
+  // 获取 API Key 用于平仓操作
+  const apiKey = getActiveApiKey();
+  const okxService = apiKey ? new OKXService(apiKey) : null;
+
+  // 处理 pending 订单：查询交易所确认是否已成交
   for (const order of pendingOrders) {
+    try {
+      if (!okxService) continue;
+      const task = dbModule.db.prepare('SELECT * FROM tasks WHERE id = ?').get(order.task_id);
+      if (!task) continue;
+
+      const orderInfo = await okxService.getOrder(order.symbol, order.exchange_order_id);
+      if (orderInfo && orderInfo.status === 'filled') {
+        dbModule.db.prepare(`
+          UPDATE orders SET status = 'filled', updated_at = datetime('now') WHERE id = ?
+        `).run(order.id);
+        logTask(order.task_id, 'info', 'order_filled', `挂单 ${order.exchange_order_id} 已成交`);
+      } else if (orderInfo && (orderInfo.status === 'canceled' || orderInfo.status === 'expired')) {
+        dbModule.db.prepare(`
+          UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?
+        `).run(orderInfo.status, order.id);
+        logTask(order.task_id, 'info', 'order_canceled', `挂单 ${order.exchange_order_id} 已${orderInfo.status === 'canceled' ? '撤销' : '过期'}`);
+      }
+    } catch (error) {
+      console.error(`[CheckOrders] Error checking pending order ${order.id}:`, error.message);
+    }
+  }
+
+  // 处理 filled 订单：止盈止损检查
+  for (const order of filledOrders) {
     try {
       const task = dbModule.db.prepare('SELECT * FROM tasks WHERE id = ?').get(order.task_id);
       if (!task) continue;
+
+      // Fix #7: 正确解析 strategy_config 获取 ATR 周期
+      const strategyConfig = task.strategy_config ? JSON.parse(task.strategy_config) : {};
+      const atrPeriod = strategyConfig.atrPeriod || 14;
 
       const result = await indicatorService.getIndicators(
         order.exchange,
         order.symbol,
         task.interval || '1H',
         1,
-        { atr: task.strategy_config?.atrPeriod || 14 }
+        { atr: atrPeriod }
       );
 
       if (!result.success || !result.data || result.data.length === 0) continue;
 
       const latest = result.data[0];
       const currentPrice = latest.close;
-      const atrValue = latest[`atr_${task.strategy_config?.atrPeriod || 14}`];
+      const atrValue = latest[`atr_${atrPeriod}`];
       const mode = order.tp_sl_mode || 'mode_a';
 
       let closeReason = null;
@@ -764,7 +802,8 @@ async function checkPendingOrders() {
       // 更新动态止盈线
       else if (atrValue && order.entry_bar_low) {
         const atrMultiplier = mode === 'mode_a' ? 2 : 3;
-        const highestPrice = order.highest_price || currentPrice;
+        // Fix #5: 先取当前最高价再计算止盈线
+        const highestPrice = Math.max(order.highest_price || 0, currentPrice);
         const newTrailingStop = highestPrice - atrValue * atrMultiplier;
 
         // 只更新更高的止盈线（向有利方向移动）
@@ -772,7 +811,7 @@ async function checkPendingOrders() {
           dbModule.db.prepare(`
             UPDATE orders SET trailing_stop_price = ?, highest_price = ?
             WHERE id = ?
-          `).run(newTrailingStop, Math.max(highestPrice, currentPrice), order.id);
+          `).run(newTrailingStop, highestPrice, order.id);
 
           console.log(`[CheckOrders] Order ${order.id} trailing stop updated to ${newTrailingStop}`);
         }
@@ -782,11 +821,33 @@ async function checkPendingOrders() {
       if (closeReason) {
         console.log(`[CheckOrders] Order ${order.id} triggered ${closeReason}, closing at ${currentPrice}`);
 
-        // 更新订单状态
-        dbModule.db.prepare(`
-          UPDATE orders SET status = ?, close_reason = ?, updated_at = datetime('now')
-          WHERE id = ?
-        `).run('closed', closeReason, order.id);
+        // Fix #1: 调用交易所执行真实平仓
+        let closeSuccess = true;
+        if (okxService) {
+          try {
+            if (order.side === 'buy') {
+              await okxService.marketSell(order.symbol, order.quantity);
+            } else {
+              await okxService.marketBuy(order.symbol, order.quantity);
+            }
+            logTask(order.task_id, 'info', 'exchange_close', `交易所平仓成功: ${order.side === 'buy' ? '卖出' : '买入'} ${order.quantity}`);
+          } catch (closeError) {
+            closeSuccess = false;
+            console.error(`[CheckOrders] Exchange close failed for order ${order.id}:`, closeError.message);
+            logTask(order.task_id, 'error', 'exchange_close_fail', `交易所平仓失败: ${closeError.message}`);
+          }
+        } else {
+          closeSuccess = false;
+          logTask(order.task_id, 'error', 'no_api_key', '无可用 API Key，无法执行交易所平仓');
+        }
+
+        // 仅在交易所平仓成功后才更新本地状态
+        if (closeSuccess) {
+          dbModule.db.prepare(`
+            UPDATE orders SET status = ?, close_reason = ?, updated_at = datetime('now')
+            WHERE id = ?
+          `).run('closed', closeReason, order.id);
+        }
 
         // 记录日志
         logTask(order.task_id, 'info', 'close_order', `触发${closeReason === 'stop_loss' ? '止损' : '动态止盈'}, 价格: ${currentPrice}`);
