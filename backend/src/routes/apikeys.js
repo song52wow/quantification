@@ -5,15 +5,28 @@ const CryptoJS = require('crypto-js');
 const { db } = require('../models/db');
 const OKXService = require('../services/okx');
 
+// 获取加密密钥
+function getEncryptionKey() {
+  const key = process.env.ENCRYPTION_KEY;
+  if (!key) {
+    throw new Error('ENCRYPTION_KEY environment variable is required but not set');
+  }
+  return key;
+}
+
 // 加密 API Key
-function encrypt(text, key = 'quant-secret-key') {
-  return CryptoJS.AES.encrypt(text, key).toString();
+function encrypt(text) {
+  return CryptoJS.AES.encrypt(text, getEncryptionKey()).toString();
 }
 
 // 解密 API Key
-function decrypt(ciphertext, key = 'quant-secret-key') {
-  const bytes = CryptoJS.AES.decrypt(ciphertext, key);
-  return bytes.toString(CryptoJS.enc.Utf8);
+function decrypt(ciphertext) {
+  try {
+    const bytes = CryptoJS.AES.decrypt(ciphertext, getEncryptionKey());
+    return bytes.toString(CryptoJS.enc.Utf8);
+  } catch (e) {
+    return null;
+  }
 }
 
 // 获取当前激活的 API Key

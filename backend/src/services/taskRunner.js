@@ -9,8 +9,83 @@ const CryptoJS = require('crypto-js');
 // 全局指标服务实例
 const indicatorService = new IndicatorService();
 
+// 指标数据缓存（用于 sync-indicator 故障时的降级模式）
+let indicatorCache = {
+  data: null,
+  timestamp: null,
+  symbol: null,
+  interval: null,
+};
+
+// 熔断器状态
+let circuitBreaker = {
+  consecutiveFailures: 0,
+  lastFailure: null,
+  mode: 'normal', // 'normal', 'degraded'
+};
+
+// 获取缓存的指标数据
+function getCachedIndicators(symbol, interval) {
+  const cacheAge = indicatorCache.timestamp ? Date.now() - indicatorCache.timestamp : Infinity;
+  const maxCacheAge = 5 * 60 * 1000; // 5 分钟缓存
+
+  if (indicatorCache.data && indicatorCache.symbol === symbol && indicatorCache.interval === interval && cacheAge < maxCacheAge) {
+    return indicatorCache.data;
+  }
+  return null;
+}
+
+// 更新指标缓存
+function updateIndicatorCache(symbol, interval, data) {
+  indicatorCache = {
+    data,
+    timestamp: Date.now(),
+    symbol,
+    interval,
+  };
+  // 重置熔断器
+  circuitBreaker.consecutiveFailures = 0;
+  circuitBreaker.mode = 'normal';
+}
+
+// 记录指标服务失败
+function recordIndicatorFailure() {
+  circuitBreaker.consecutiveFailures++;
+  circuitBreaker.lastFailure = Date.now();
+
+  if (circuitBreaker.consecutiveFailures >= 3) {
+    circuitBreaker.mode = 'degraded';
+    console.warn('[CircuitBreaker] Entered degraded mode - indicator service unavailable');
+  }
+}
+
+// 检查是否处于降级模式
+function isDegradedMode() {
+  if (circuitBreaker.mode !== 'degraded') return false;
+
+  // 降级模式 10 分钟后自动恢复尝试
+  const timeSinceFailure = Date.now() - circuitBreaker.lastFailure;
+  if (timeSinceFailure > 10 * 60 * 1000) {
+    circuitBreaker.mode = 'normal';
+    circuitBreaker.consecutiveFailures = 0;
+    console.log('[CircuitBreaker] Degraded mode auto-recovery check');
+  }
+
+  return circuitBreaker.mode === 'degraded';
+}
+
+// 获取加密密钥
+function getEncryptionKey() {
+  const key = process.env.ENCRYPTION_KEY;
+  if (!key) {
+    throw new Error('ENCRYPTION_KEY environment variable is required but not set');
+  }
+  return key;
+}
+
 // 解密 API Key
-function decrypt(ciphertext, key = 'quant-secret-key') {
+function decrypt(ciphertext) {
+  const key = getEncryptionKey();
   try {
     const bytes = CryptoJS.AES.decrypt(ciphertext, key);
     return bytes.toString(CryptoJS.enc.Utf8);
@@ -40,6 +115,163 @@ function logTask(taskId, level, eventType, content, data = null) {
     INSERT INTO task_logs (id, task_id, level, event_type, content, data)
     VALUES (?, ?, ?, ?, ?, ?)
   `).run(id, taskId, level, eventType, content, data ? JSON.stringify(data) : null);
+}
+
+// ========== 风控辅助函数 ==========
+
+// 获取系统配置
+function getSystemConfig() {
+  let config = dbModule.db.prepare('SELECT * FROM system_config WHERE id = 1').get();
+  if (!config) {
+    // 初始化默认配置
+    dbModule.db.prepare(`
+      INSERT OR IGNORE INTO system_config (id, max_global_exposure_usdt, max_daily_loss_usdt, emergency_stop)
+      VALUES (1, 0, 0, 0)
+    `).run();
+    config = dbModule.db.prepare('SELECT * FROM system_config WHERE id = 1').get();
+  }
+  return config;
+}
+
+// 记录审计日志
+function logAudit(action, payload, actorId = 'system') {
+  const id = uuidv4();
+  dbModule.db.prepare(`
+    INSERT INTO audit_logs (id, actor_id, action, payload)
+    VALUES (?, ?, ?, ?)
+  `).run(id, actorId, action, JSON.stringify(payload));
+}
+
+// 获取任务当前敞口（USD）
+function getTaskExposure(taskId, symbol) {
+  const orders = dbModule.db.prepare(`
+    SELECT * FROM orders WHERE task_id = ? AND symbol = ? AND status IN ('pending', 'filled')
+  `).all(taskId, symbol);
+
+  let exposure = 0;
+  for (const order of orders) {
+    const filledQty = order.filled_qty || order.quantity || 0;
+    const price = order.avg_fill_price || order.price || 0;
+    exposure += filledQty * price;
+  }
+  return exposure;
+}
+
+// 获取全局敞口（USD）
+function getGlobalExposure() {
+  const orders = dbModule.db.prepare(`
+    SELECT * FROM orders WHERE status IN ('pending', 'filled')
+  `).all();
+
+  let exposure = 0;
+  for (const order of orders) {
+    const filledQty = order.filled_qty || order.quantity || 0;
+    const price = order.avg_fill_price || order.price || 0;
+    exposure += filledQty * price;
+  }
+  return exposure;
+}
+
+// 获取当日已实现亏损
+function getTodayRealizedPnl() {
+  const result = dbModule.db.prepare(`
+    SELECT COALESCE(SUM(realized_pnl), 0) as total_pnl
+    FROM orders
+    WHERE closed_at >= date('now', 'start of day')
+      AND realized_pnl IS NOT NULL
+  `).get();
+
+  return result.total_pnl || 0;
+}
+
+// 检查紧急停止
+function isEmergencyStop() {
+  const config = getSystemConfig();
+  return config.emergency_stop === 1;
+}
+
+// 风控检查：下单前校验
+async function riskCheck(task, orderAmount, okxService) {
+  const config = getSystemConfig();
+
+  // 1. 检查紧急停止
+  if (isEmergencyStop()) {
+    throw new Error('Emergency stop is active. All trading is halted.');
+  }
+
+  // 2. 检查每日亏损熔断
+  if (config.max_daily_loss_usdt > 0) {
+    const todayPnl = getTodayRealizedPnl();
+    if (todayPnl <= -config.max_daily_loss_usdt) {
+      // 暂停所有任务
+      dbModule.db.prepare(`
+        UPDATE tasks SET status = 'paused_risk', updated_at = datetime('now')
+        WHERE status = 'running'
+      `).run();
+      logAudit('daily_loss_circuit_breaker', { todayPnl, threshold: config.max_daily_loss_usdt });
+      throw new Error(`Daily loss circuit breaker triggered: ${todayPnl} <= -${config.max_daily_loss_usdt}`);
+    }
+  }
+
+  // 3. 检查任务仓位上限
+  if (task.risk_config) {
+    const riskConfig = typeof task.risk_config === 'string'
+      ? JSON.parse(task.risk_config)
+      : task.risk_config;
+
+    const maxTaskPosition = Number(riskConfig.max_task_position_usdt || 0);
+    if (maxTaskPosition > 0) {
+      const currentExposure = getTaskExposure(task.id, task.symbol);
+      if (currentExposure + orderAmount > maxTaskPosition) {
+        throw new Error(`Task position limit exceeded: ${currentExposure + orderAmount} > ${maxTaskPosition}`);
+      }
+    }
+  }
+
+  // 4. 检查全局仓位上限
+  if (config.max_global_exposure_usdt > 0) {
+    const globalExposure = getGlobalExposure();
+    if (globalExposure + orderAmount > config.max_global_exposure_usdt) {
+      throw new Error(`Global exposure limit exceeded: ${globalExposure + orderAmount} > ${config.max_global_exposure_usdt}`);
+    }
+  }
+
+  // 5. 检查余额
+  const balance = await okxService.getBalance();
+  const minBalanceBuffer = 10; // 保留 10 USDT 缓冲
+  if (task.side === 'buy' && Number(balance.available) < orderAmount + minBalanceBuffer) {
+    throw new Error(`Insufficient balance: available ${balance.available}, required ${orderAmount}`);
+  }
+
+  // 6. 检查真实持仓（防止重复买入）
+  const baseCcy = task.symbol.split('-')[0];
+  if (task.side === 'buy') {
+    const baseBalance = await okxService.getAssetBalance(baseCcy);
+    if (Number(baseBalance.all) > 0) {
+      throw new Error(`Existing spot position detected: ${baseCcy} balance is ${baseBalance.all}`);
+    }
+  }
+}
+
+// 轮询等待订单确认
+async function waitForOrderFill(okxService, symbol, orderId, maxRetries = 5) {
+  for (let i = 0; i < maxRetries; i++) {
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    try {
+      const order = await okxService.getOrder(symbol, orderId);
+      if (['filled', 'canceled', 'expired'].includes(order.status)) {
+        return order;
+      }
+    } catch (e) {
+      console.error(`[WaitForFill] Error checking order ${orderId}:`, e.message);
+    }
+  }
+  // 最后一次尝试
+  try {
+    return await okxService.getOrder(symbol, orderId);
+  } catch (e) {
+    return null;
+  }
 }
 
 // 计算止盈止损价格
@@ -498,8 +730,24 @@ async function executeTask(task) {
     );
 
     if (!result.success || !result.data || result.data.length === 0) {
+      // 指标服务失败，尝试使用缓存
+      const cachedData = getCachedIndicators(task.symbol, task.interval);
+      if (cachedData && cachedData.length > 0) {
+        recordIndicatorFailure();
+        console.warn(`[CircuitBreaker] Using cached indicators for ${task.symbol} - service may be down`);
+
+        if (isDegradedMode()) {
+          // 降级模式：不允许开新仓，只能平仓
+          logTask(task.id, 'warn', 'degraded_mode', 'Indicator service unavailable, degraded mode active - only closing allowed');
+          // 标记任务需要特殊处理：跳过开仓，仅处理现有持仓的止盈止损
+          return; // 暂时跳过，等后续止盈止损逻辑处理
+        }
+      }
       throw new Error(result.error || 'Failed to fetch indicators');
     }
+
+    // 更新缓存
+    updateIndicatorCache(task.symbol, task.interval, result.data);
 
     const indicatorData = result.data;
     const latest = indicatorData[indicatorData.length - 1];
@@ -586,20 +834,63 @@ async function executeTask(task) {
       }
     }
 
+    // 7. 风控检查（下单前）
+    const orderAmount = orderPrice * quantity;
+    await riskCheck(task, orderAmount, okxService);
+
     logTask(task.id, 'info', 'order', `Placing ${task.side} order: ${quantity} @ ${orderPrice}`, {
       takeProfitPrice,
       stopLossPrice,
     });
 
-    // 7. 下单
+    // 8. 下单（分主单和 TP/SL 两阶段）
     let orderResult;
+    let filledQty = quantity;
+    let avgFillPrice = orderPrice;
+    let algoOrderId = null;
+
     if (task.order_type === 'market') {
+      // 8a. 市价主单（不带 TP/SL）
       if (task.side === 'buy') {
-        orderResult = await okxService.marketBuy(task.symbol, quantity, takeProfitPrice, stopLossPrice);
+        orderResult = await okxService.placeOrderOnly(task.symbol, 'buy', 'market', null, quantity);
       } else {
-        orderResult = await okxService.marketSell(task.symbol, quantity, takeProfitPrice, stopLossPrice);
+        orderResult = await okxService.placeOrderOnly(task.symbol, 'sell', 'market', null, quantity);
+      }
+
+      // 8b. 等待主单成交确认
+      const filledOrder = await waitForOrderFill(okxService, task.symbol, orderResult.orderId);
+
+      if (!filledOrder) {
+        throw new Error('Failed to confirm order fill');
+      }
+
+      if (filledOrder.status !== 'filled') {
+        throw new Error(`Order not filled: status=${filledOrder.status}`);
+      }
+
+      // 更新成交信息
+      filledQty = Number(filledOrder.filledQty) || quantity;
+      avgFillPrice = Number(filledOrder.avgPrice) || orderPrice;
+
+      // 8c. 主单成交后再提交 TP/SL 条件单
+      if (stopLossPrice || takeProfitPrice) {
+        try {
+          const algoResult = await okxService.placeAlgoTpSl(
+            task.symbol,
+            task.side,
+            filledQty,
+            takeProfitPrice, // 动态止盈由本地跟踪，这里传 null
+            stopLossPrice
+          );
+          algoOrderId = algoResult.algoOrderId;
+          logTask(task.id, 'info', 'tp_sl_algo', `TP/SL algo order placed: ${algoOrderId}`);
+        } catch (algoError) {
+          // TP/SL 失败告警（主单已成交，需要人工介入）
+          logTask(task.id, 'error', 'tp_sl_failed', `TP/SL failed: ${algoError.message} - ORDER RISK UNPROTECTED`);
+        }
       }
     } else {
+      // 限价单：TP/SL 附加在主单上
       if (task.side === 'buy') {
         orderResult = await okxService.limitBuy(task.symbol, orderPrice, quantity, takeProfitPrice, stopLossPrice);
       } else {
@@ -607,7 +898,7 @@ async function executeTask(task) {
       }
     }
 
-    // 8. 记录订单
+    // 9. 记录订单
     const orderId = uuidv4();
     const mode = task.tp_sl_mode || 'mode_a';
     const atrMultiplier = mode === 'mode_a' ? 2 : 3; // 动态止盈 ATR 倍数
@@ -616,15 +907,26 @@ async function executeTask(task) {
       INSERT INTO orders (
         id, task_id, exchange, symbol, side, order_type, price, quantity, amount,
         take_profit_price, stop_loss_price, tp_sl_mode, entry_bar_low,
-        initial_stop_loss, atr_value, trailing_stop_price, exchange_order_id, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+        initial_stop_loss, atr_value, trailing_stop_price, exchange_order_id,
+        algo_order_id, filled_qty, avg_fill_price, entry_price, status, exchange_state
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
     `).run(
       orderId, task.id, task.exchange, task.symbol, task.side, task.order_type,
       orderPrice, quantity, orderPrice * quantity, takeProfitPrice, stopLossPrice, mode,
-      entryBarLow, stopLossPrice, atrValue, null, orderResult.orderId
+      entryBarLow, stopLossPrice, atrValue, null, orderResult.orderId,
+      algoOrderId, filledQty, avgFillPrice, avgFillPrice, task.order_type === 'market' ? 'filled' : 'pending',
+      task.order_type === 'market' ? 'filled' : 'pending'
     );
 
     logTask(task.id, 'success', 'order_placed', `Order placed: ${orderResult.orderId}, TP/SL Mode: ${mode}, ATR×${atrMultiplier}`);
+
+    // 10. 市价单立即同步状态
+    if (task.order_type === 'market') {
+      dbModule.db.prepare(`
+        UPDATE orders SET status = 'filled', last_synced_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ?
+      `).run(orderId);
+    }
 
     // 发送 Telegram 通知
     await telegramService.sendTaskNotification(task, {

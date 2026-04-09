@@ -2,6 +2,38 @@ const express = require('express');
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 const { db } = require('../models/db');
+const OKXService = require('../services/okx');
+const CryptoJS = require('crypto-js');
+
+// 获取加密密钥
+function getEncryptionKey() {
+  const key = process.env.ENCRYPTION_KEY;
+  if (!key) throw new Error('ENCRYPTION_KEY environment variable is required');
+  return key;
+}
+
+// 解密
+function decrypt(ciphertext) {
+  try {
+    const bytes = CryptoJS.AES.decrypt(ciphertext, getEncryptionKey());
+    return bytes.toString(CryptoJS.enc.Utf8);
+  } catch (e) {
+    return null;
+  }
+}
+
+// 获取激活的 API Key
+function getActiveApiKey() {
+  const row = db.prepare('SELECT * FROM api_keys WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1').get();
+  if (!row) return null;
+  return {
+    apiKey: decrypt(row.api_key),
+    secretKey: decrypt(row.secret_key),
+    passphrase: row.passphrase ? decrypt(row.passphrase) : null,
+    exchange: row.exchange,
+    simulated: row.simulated === 1,
+  };
+}
 
 // 获取所有订单
 router.get('/', (req, res) => {
@@ -112,6 +144,154 @@ router.delete('/:id', (req, res) => {
   try {
     db.prepare('DELETE FROM orders WHERE id = ?').run(req.params.id);
     res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 手动平仓
+router.post('/:id/close', async (req, res) => {
+  try {
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+    if (!order) {
+      return res.status(404).json({ success: false, error: '订单不存在' });
+    }
+
+    if (order.status !== 'filled') {
+      return res.status(400).json({ success: false, error: '只能平仓已成交订单' });
+    }
+
+    const apiKey = getActiveApiKey();
+    if (!apiKey) {
+      return res.status(400).json({ success: false, error: '未配置 API Key' });
+    }
+
+    // 更新状态为 closing
+    db.prepare(`
+      UPDATE orders SET status = 'closing', close_reason = 'manual', updated_at = datetime('now')
+      WHERE id = ?
+    `).run(order.id);
+
+    // 执行平仓
+    const okxService = new OKXService(apiKey);
+    try {
+      const closeQty = order.filled_qty || order.quantity;
+      let closeResult;
+
+      if (order.side === 'buy') {
+        closeResult = await okxService.marketSell(order.symbol, closeQty);
+      } else {
+        closeResult = await okxService.marketBuy(order.symbol, closeQty);
+      }
+
+      // 计算已实现 PnL（简化版：忽略手续费）
+      const exitPrice = closeResult.avgPrice || order.price;
+      const entryPrice = order.avg_fill_price || order.entry_price || order.price;
+      const qty = order.filled_qty || order.quantity;
+      const realizedPnl = (exitPrice - entryPrice) * qty * (order.side === 'sell' ? 1 : 1);
+
+      // 更新订单状态
+      db.prepare(`
+        UPDATE orders SET
+          status = 'closed',
+          close_price = ?,
+          realized_pnl = ?,
+          closed_at = datetime('now'),
+          updated_at = datetime('now')
+        WHERE id = ?
+      `).run(exitPrice, realizedPnl, order.id);
+
+      res.json({
+        success: true,
+        data: {
+          order_id: order.id,
+          close_price: exitPrice,
+          realized_pnl: realizedPnl,
+          exchange_order_id: closeResult.orderId,
+        }
+      });
+    } catch (closeError) {
+      // 平仓失败，恢复状态
+      db.prepare(`
+        UPDATE orders SET status = 'filled', updated_at = datetime('now')
+        WHERE id = ?
+      `).run(order.id);
+
+      return res.status(500).json({ success: false, error: `平仓失败: ${closeError.message}` });
+    }
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 持仓概览
+router.get('/positions/overview', async (req, res) => {
+  try {
+    // 从数据库聚合当前持仓
+    const filledOrders = db.prepare(`
+      SELECT symbol, side, SUM(filled_qty) as total_qty, AVG(avg_fill_price) as avg_cost
+      FROM orders
+      WHERE status = 'filled'
+      GROUP BY symbol, side
+    `).all();
+
+    // 获取当前价格（需要外部价格数据，这里简化处理）
+    const positions = filledOrders.map(order => {
+      const qty = order.total_qty || 0;
+      const avgCost = order.avg_cost || 0;
+      return {
+        symbol: order.symbol,
+        side: order.side,
+        quantity: qty,
+        avg_cost: avgCost,
+        market_value: qty * avgCost, // 简化计算
+        unrealized_pnl: 0, // 需要实时价格
+      };
+    });
+
+    res.json({ success: true, data: positions });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// PnL 汇总
+router.get('/pnl/summary', (req, res) => {
+  try {
+    // 当日已实现 PnL
+    const todayPnl = db.prepare(`
+      SELECT COALESCE(SUM(realized_pnl), 0) as total
+      FROM orders
+      WHERE closed_at >= date('now', 'start of day')
+        AND realized_pnl IS NOT NULL
+    `).get();
+
+    // 历史累计 PnL
+    const totalPnl = db.prepare(`
+      SELECT COALESCE(SUM(realized_pnl), 0) as total
+      FROM orders
+      WHERE realized_pnl IS NOT NULL
+    `).get();
+
+    // 订单统计
+    const orderStats = db.prepare(`
+      SELECT
+        COUNT(*) as total_orders,
+        SUM(CASE WHEN status = 'filled' THEN 1 ELSE 0 END) as filled_orders,
+        SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) as closed_orders
+      FROM orders
+    `).get();
+
+    res.json({
+      success: true,
+      data: {
+        today_realized_pnl: todayPnl?.total || 0,
+        total_realized_pnl: totalPnl?.total || 0,
+        total_orders: orderStats?.total_orders || 0,
+        filled_orders: orderStats?.filled_orders || 0,
+        closed_orders: orderStats?.closed_orders || 0,
+      }
+    });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }

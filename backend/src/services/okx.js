@@ -87,6 +87,135 @@ class OKXService {
     throw new Error(result.msg || '获取余额失败');
   }
 
+  // 获取指定币种余额
+  async getAssetBalance(ccy) {
+    const requestPath = '/api/v5/account/balance';
+    const result = await this._request('GET', requestPath);
+
+    if (result.code === '0') {
+      const balances = result.data[0]?.details || [];
+      const assetBalance = balances.find(b => b.ccy === ccy);
+      return {
+        available: assetBalance?.availBal || '0',
+        frozen: assetBalance?.frozenBal || '0',
+        all: assetBalance?.totalBal || '0',
+      };
+    }
+    throw new Error(result.msg || `获取 ${ccy} 余额失败`);
+  }
+
+  // 获取所有持仓
+  async getPositions() {
+    const requestPath = '/api/v5/account/positions?instType=SPOT';
+    const result = await this._request('GET', requestPath);
+
+    if (result.code === '0') {
+      return result.data || [];
+    }
+    throw new Error(result.msg || '获取持仓失败');
+  }
+
+  // 获取所有挂单
+  async getOpenOrders() {
+    const requestPath = '/api/v5/trade/orders-pending?instType=SPOT';
+    const result = await this._request('GET', requestPath);
+
+    if (result.code === '0') {
+      return result.data || [];
+    }
+    throw new Error(result.msg || '获取挂单失败');
+  }
+
+  // 撤销所有挂单
+  async cancelAllOrders() {
+    const openOrders = await this.getOpenOrders();
+    if (openOrders.length === 0) return { canceled: 0 };
+
+    const cancelRequests = openOrders.map(order => ({
+      instId: order.instId,
+      ordId: order.ordId,
+    }));
+
+    const requestPath = '/api/v5/trade/cancel-batch-orders';
+    const result = await this._request('POST', requestPath, cancelRequests);
+
+    if (result.code === '0') {
+      const canceledCount = result.data.filter(o => o.sCode === '0').length;
+      return { canceled: canceledCount, failed: result.data.length - canceledCount };
+    }
+    throw new Error(result.msg || '批量撤单失败');
+  }
+
+  // 下单（不带 TP/SL，用于主单）
+  async placeOrderOnly(symbol, side, orderType, price, quantity) {
+    const requestPath = '/api/v5/trade/order';
+    const orderBody = {
+      instId: symbol,
+      tdMode: 'cash',
+      side: side,
+      ordType: orderType,
+      sz: quantity.toString(),
+    };
+
+    if (orderType === 'limit') {
+      orderBody.px = price.toString();
+    }
+
+    const result = await this._request('POST', requestPath, [orderBody]);
+
+    if (result.code === '0' && result.data[0]?.sCode === '0') {
+      return {
+        orderId: result.data[0].ordId,
+        orderIdStr: result.data[0].ordIdStr,
+        status: 'success',
+      };
+    }
+
+    throw new Error(result.data[0]?.sMsg || result.msg || '下单失败');
+  }
+
+  // 提交交易所端条件单（TP/SL 止盈止损）
+  async placeAlgoTpSl(instId, side, sz, tpTriggerPx, slTriggerPx, tpOrdPx = '-1', slOrdPx = '-1') {
+    const requestPath = '/api/v5/trade/order-algo';
+
+    const algoOrders = [];
+    if (tpTriggerPx) {
+      algoOrders.push({
+        instId,
+        tdMode: 'cash',
+        side: side === 'buy' ? 'sell' : 'buy',
+        ordType: 'conditional',
+        sz: sz.toString(),
+        tpTriggerPx: tpTriggerPx.toString(),
+        tpOrdPx,
+      });
+    }
+    if (slTriggerPx) {
+      algoOrders.push({
+        instId,
+        tdMode: 'cash',
+        side: side === 'buy' ? 'sell' : 'buy',
+        ordType: 'conditional',
+        sz: sz.toString(),
+        slTriggerPx: slTriggerPx.toString(),
+        slOrdPx,
+      });
+    }
+
+    if (algoOrders.length === 0) return { algoOrderId: null };
+
+    const result = await this._request('POST', requestPath, algoOrders);
+
+    if (result.code === '0' && result.data[0]?.sCode === '0') {
+      return {
+        algoOrderId: result.data[0].ordId,
+        status: 'success',
+      };
+    }
+
+    throw new Error(result.data[0]?.sMsg || result.msg || '条件单下单失败');
+  }
+
   // 现货下单
   async placeOrder(symbol, side, orderType, price, quantity, takeProfitPrice = null, stopLossPrice = null) {
     const requestPath = '/api/v5/trade/order';

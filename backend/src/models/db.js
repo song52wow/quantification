@@ -110,6 +110,46 @@ function initDatabase(targetDb) {
     )
   `);
 
+  // 系统配置表（风控配置）
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS system_config (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      max_global_exposure_usdt REAL DEFAULT 0,
+      max_daily_loss_usdt REAL DEFAULT 0,
+      emergency_stop INTEGER DEFAULT 0,
+      emergency_stop_at TEXT,
+      updated_at TEXT DEFAULT (datetime('now'))
+    )
+  `);
+
+  // 持仓快照表
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS positions (
+      id TEXT PRIMARY KEY,
+      symbol TEXT NOT NULL,
+      side TEXT NOT NULL,
+      quantity REAL NOT NULL,
+      avg_cost REAL NOT NULL,
+      market_price REAL,
+      unrealized_pnl REAL,
+      exchange_position_id TEXT,
+      last_synced_at TEXT,
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now)')
+    )
+  `);
+
+  // 审计日志表
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id TEXT PRIMARY KEY,
+      actor_id TEXT,
+      action TEXT NOT NULL,
+      payload TEXT,
+      created_at TEXT DEFAULT (datetime('now'))
+    )
+  `);
+
   // Telegram 通知配置表
   d.exec(`
     CREATE TABLE IF NOT EXISTS notification_config (
@@ -119,6 +159,7 @@ function initDatabase(targetDb) {
       telegram_bot_token TEXT,
       last_test_result TEXT,
       last_test_at TEXT,
+      notify_level TEXT DEFAULT 'signal',
       updated_at TEXT DEFAULT (datetime('now'))
     )
   `);
@@ -128,6 +169,27 @@ function initDatabase(targetDb) {
     d.exec(`ALTER TABLE notification_config ADD COLUMN notify_level TEXT DEFAULT 'signal'`);
   } catch (e) {
     // 列已存在时忽略
+  }
+
+  // 兼容已有数据库：添加 orders 表新字段
+  const orderNewColumns = [
+    'entry_price REAL',
+    'close_price REAL',
+    'filled_qty REAL DEFAULT 0',
+    'avg_fill_price REAL',
+    'algo_order_id TEXT',
+    'realized_pnl REAL',
+    'closed_at TEXT',
+    'last_synced_at TEXT',
+    'exchange_state TEXT DEFAULT "unknown"'
+  ];
+  for (const col of orderNewColumns) {
+    const colName = col.split(' ')[0];
+    try {
+      d.exec(`ALTER TABLE orders ADD COLUMN ${col}`);
+    } catch (e) {
+      // 列已存在时忽略
+    }
   }
 
   console.log('数据库初始化完成');
