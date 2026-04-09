@@ -80,12 +80,16 @@ describe('OKXService signing', () => {
       expect(simService.simulated).toBe(true);
     });
 
-    test('_simulateRequest returns success response', async () => {
+    test('simulated=true adds x-simulated-trading header', () => {
       const simService = new OKXService({ ...config, simulated: true });
-      const result = await simService._simulateRequest('POST', '/api/v5/trade/order', {});
-      expect(result.code).toBe('0');
-      expect(result.data[0].ordId).toMatch(/^sim_/);
-      expect(result.data[0].sCode).toBe('0');
+      const headers = simService._getHeaders('GET', '/api/v5/account/balance', '');
+      expect(headers['x-simulated-trading']).toBe('1');
+    });
+
+    test('simulated=false does NOT add x-simulated-trading header', () => {
+      const realService = new OKXService({ ...config, simulated: false });
+      const headers = realService._getHeaders('GET', '/api/v5/account/balance', '');
+      expect(headers['x-simulated-trading']).toBeUndefined();
     });
   });
 });

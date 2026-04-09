@@ -1,9 +1,13 @@
 const OKXService = require('../../services/okx');
+const axios = require('axios');
+const MockAdapter = require('axios-mock-adapter');
 
-describe('OKXService simulated mode', () => {
+describe('OKXService simulated mode (x-simulated-trading header)', () => {
+  let mock;
   let service;
 
   beforeEach(() => {
+    mock = new MockAdapter(axios);
     service = new OKXService({
       apiKey: 'sim-api-key',
       secretKey: 'sim-secret-key',
@@ -12,64 +16,45 @@ describe('OKXService simulated mode', () => {
     });
   });
 
-  test('marketBuy returns success with sim_ orderId', async () => {
-    const r = await service.marketBuy('BTC-USDT', 0.001);
-    expect(r.status).toBe('success');
-    expect(r.orderId).toMatch(/^sim_/);
+  afterEach(() => {
+    mock.restore();
   });
 
-  test('marketSell returns success', async () => {
-    const r = await service.marketSell('BTC-USDT', 0.001);
-    expect(r.status).toBe('success');
-  });
+  test('getBalance sends x-simulated-trading: 1 header', async () => {
+    mock.onGet(/\/api\/v5\/account\/balance/).reply((config) => {
+      expect(config.headers['x-simulated-trading']).toBe('1');
+      return [200, {
+        code: '0', msg: '', data: [{ details: [{ ccy: 'USDT', availBal: '1000', frozenBal: '0', totalBal: '1000' }] }],
+      }];
+    });
 
-  test('limitBuy returns success', async () => {
-    const r = await service.limitBuy('BTC-USDT', 69000, 0.001);
-    expect(r.status).toBe('success');
-  });
-
-  test('limitSell returns success', async () => {
-    const r = await service.limitSell('BTC-USDT', 69000, 0.001);
-    expect(r.status).toBe('success');
-  });
-
-  test('limitBuy with TP/SL passes through simulated', async () => {
-    const r = await service.limitBuy('BTC-USDT', 69000, 0.001, 72000, 67000);
-    expect(r.status).toBe('success');
-    expect(r.orderId).toMatch(/^sim_/);
-  });
-
-  test('getBalance returns zero balances in simulated mode', async () => {
     const r = await service.getBalance();
-    expect(r.available).toBe('0');
-    expect(r.frozen).toBe('0');
-    expect(r.all).toBe('0');
+    expect(r.available).toBe('1000');
   });
 
-  test('cancelOrder returns success', async () => {
-    const r = await service.cancelOrder('BTC-USDT', 'sim_123');
-    expect(r.success).toBe(true);
-  });
+  test('testConnection succeeds with simulated header', async () => {
+    mock.onGet(/\/api\/v5\/account\/balance/).reply(200, {
+      code: '0', msg: '', data: [{ details: [{ ccy: 'USDT', availBal: '500', frozenBal: '0', totalBal: '500' }] }],
+    });
 
-  test('getOrder returns order data', async () => {
-    const r = await service.getOrder('BTC-USDT', 'sim_123');
-    expect(r.orderId).toMatch(/^sim_/);
-  });
-
-  test('getInstrument returns instrument data', async () => {
-    const r = await service.getInstrument('BTC-USDT');
-    expect(r.ordId).toBeDefined(); // simulated response shape
-  });
-
-  test('testConnection succeeds in simulated mode', async () => {
     const r = await service.testConnection();
     expect(r.success).toBe(true);
+  });
+
+  test('placeOrder sends x-simulated-trading header', async () => {
+    mock.onPost('https://www.okx.com/api/v5/trade/order').reply(200, {
+      code: '0', msg: '', data: [{ ordId: '12345', ordIdStr: '12345', sCode: '0', sMsg: 'success' }],
+    });
+
+    const r = await service.marketBuy('BTC-USDT', 0.001);
+    expect(r.orderId).toBe('12345');
+
+    const headers = mock.history.post[0].headers;
+    expect(headers['x-simulated-trading']).toBe('1');
   });
 });
 
 describe('OKXService real mode (mocked HTTP)', () => {
-  const axios = require('axios');
-  const MockAdapter = require('axios-mock-adapter');
   let mock;
   let service;
 
@@ -87,25 +72,25 @@ describe('OKXService real mode (mocked HTTP)', () => {
     mock.restore();
   });
 
-  test('placeOrder sends correct request body structure', async () => {
+  test('placeOrder sends correct request body structure (single object, not array)', async () => {
     mock.onPost('https://www.okx.com/api/v5/trade/order').reply(200, {
-      code: '0',
-      msg: '',
-      data: [{ ordId: '12345', ordIdStr: '12345', sCode: '0', sMsg: 'success' }],
+      code: '0', msg: '', data: [{ ordId: '12345', ordIdStr: '12345', sCode: '0', sMsg: 'success' }],
     });
 
     const r = await service.placeOrder('BTC-USDT', 'buy', 'limit', 69000, 0.001, 72000, 67000);
     expect(r.orderId).toBe('12345');
 
     const reqBody = JSON.parse(mock.history.post[0].data);
-    expect(reqBody[0].instId).toBe('BTC-USDT');
-    expect(reqBody[0].tdMode).toBe('cash');
-    expect(reqBody[0].side).toBe('buy');
-    expect(reqBody[0].ordType).toBe('limit');
-    expect(reqBody[0].sz).toBe('0.001');
-    expect(reqBody[0].px).toBe('69000');
-    expect(reqBody[0].tpTriggerPx).toBe('72000');
-    expect(reqBody[0].slTriggerPx).toBe('67000');
+    // 单笔下单 body 应该是对象，不是数组
+    expect(Array.isArray(reqBody)).toBe(false);
+    expect(reqBody.instId).toBe('BTC-USDT');
+    expect(reqBody.tdMode).toBe('cash');
+    expect(reqBody.side).toBe('buy');
+    expect(reqBody.ordType).toBe('limit');
+    expect(reqBody.sz).toBe('0.001');
+    expect(reqBody.px).toBe('69000');
+    expect(reqBody.tpTriggerPx).toBe('72000');
+    expect(reqBody.slTriggerPx).toBe('67000');
   });
 
   test('placeOrder without TP/SL omits those fields', async () => {
@@ -115,8 +100,8 @@ describe('OKXService real mode (mocked HTTP)', () => {
 
     await service.placeOrder('BTC-USDT', 'buy', 'market', null, 0.001);
     const reqBody = JSON.parse(mock.history.post[0].data);
-    expect(reqBody[0].tpTriggerPx).toBeUndefined();
-    expect(reqBody[0].slTriggerPx).toBeUndefined();
+    expect(reqBody.tpTriggerPx).toBeUndefined();
+    expect(reqBody.slTriggerPx).toBeUndefined();
   });
 
   test('market order omits price', async () => {
@@ -126,8 +111,18 @@ describe('OKXService real mode (mocked HTTP)', () => {
 
     await service.marketBuy('BTC-USDT', 0.001);
     const reqBody = JSON.parse(mock.history.post[0].data);
-    expect(reqBody[0].ordType).toBe('market');
-    expect(reqBody[0].px).toBeUndefined();
+    expect(reqBody.ordType).toBe('market');
+    expect(reqBody.px).toBeUndefined();
+  });
+
+  test('real mode does NOT include x-simulated-trading header', async () => {
+    mock.onGet(/\/api\/v5\/account\/balance/).reply(200, {
+      code: '0', msg: '', data: [{ details: [{ ccy: 'USDT', availBal: '1000', frozenBal: '0', totalBal: '1000' }] }],
+    });
+
+    await service.getBalance();
+    const headers = mock.history.get[0].headers;
+    expect(headers['x-simulated-trading']).toBeUndefined();
   });
 
   test('headers include OK-ACCESS-KEY, SIGN, TIMESTAMP, PASSPHRASE', async () => {
@@ -174,13 +169,18 @@ describe('OKXService real mode (mocked HTTP)', () => {
     expect(r.avgPrice).toBe('69000');
   });
 
-  test('cancelOrder returns success', async () => {
+  test('cancelOrder sends single object body', async () => {
     mock.onPost(/\/api\/v5\/trade\/cancel-order/).reply(200, {
       code: '0', msg: '', data: [{ sCode: '0', sMsg: 'success' }],
     });
 
     const r = await service.cancelOrder('BTC-USDT', '999');
     expect(r.success).toBe(true);
+
+    const reqBody = JSON.parse(mock.history.post[0].data);
+    expect(Array.isArray(reqBody)).toBe(false);
+    expect(reqBody.instId).toBe('BTC-USDT');
+    expect(reqBody.ordId).toBe('999');
   });
 
   test('cancelOrder throws on failure', async () => {
@@ -200,12 +200,20 @@ describe('OKXService real mode (mocked HTTP)', () => {
     expect(r.instId).toBe('BTC-USDT');
   });
 
-  test('API error response throws', async () => {
+  test('API error response includes OKX error code', async () => {
     mock.onPost('https://www.okx.com/api/v5/trade/order').reply(200, {
       code: '0', msg: '', data: [{ ordId: '123', sCode: '51001', sMsg: 'Insufficient balance' }],
     });
 
     await expect(service.marketBuy('BTC-USDT', 10)).rejects.toThrow('Insufficient balance');
+  });
+
+  test('HTTP 401 error includes OKX error details', async () => {
+    mock.onGet(/\/api\/v5\/account\/balance/).reply(401, {
+      code: '50103', msg: 'Invalid sign', error_message: 'Invalid OK-ACCESS-SIGN',
+    });
+
+    await expect(service.getBalance()).rejects.toThrow('OKX 50103');
   });
 
   test('network error throws', async () => {
