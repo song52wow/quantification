@@ -3,7 +3,15 @@ const CryptoJS = require('crypto-js');
 // 简单的 JWT-like token 验证（HS256）
 // token 格式: base64(header).base64(payload).base64(signature)
 
-function createToken(payload, secret = process.env.JWT_SECRET || 'default-secret') {
+function getJwtSecret() {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    throw new Error('JWT_SECRET environment variable is required but not set');
+  }
+  return secret;
+}
+
+function createToken(payload, secret = getJwtSecret()) {
   const header = { alg: 'HS256', typ: 'JWT' };
   const headerEncoded = CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(JSON.stringify(header)));
   const payloadEncoded = CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(JSON.stringify(payload)));
@@ -14,7 +22,7 @@ function createToken(payload, secret = process.env.JWT_SECRET || 'default-secret
   return `${headerEncoded}.${payloadEncoded}.${signatureEncoded}`;
 }
 
-function verifyToken(token, secret = process.env.JWT_SECRET || 'default-secret') {
+function verifyToken(token, secret = getJwtSecret()) {
   try {
     const [headerEncoded, payloadEncoded, signatureEncoded] = token.split('.');
 

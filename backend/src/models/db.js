@@ -135,7 +135,7 @@ function initDatabase(targetDb) {
       exchange_position_id TEXT,
       last_synced_at TEXT,
       created_at TEXT DEFAULT (datetime('now')),
-      updated_at TEXT DEFAULT (datetime('now)')
+      updated_at TEXT DEFAULT (datetime('now'))
     )
   `);
 

@@ -10,7 +10,7 @@ const indicatorsRouter = require('./routes/indicators');
 const notificationRouter = require('./routes/notification');
 const riskRouter = require('./routes/risk');
 const backtestRouter = require('./routes/backtest');
-const { authRequired } = require('./middleware/auth');
+const { authRequired, createToken } = require('./middleware/auth');
 
 // 验证 ENCRYPTION_KEY（仅在非模拟模式且有加密数据时）
 if (process.env.ENCRYPTION_KEY) {
@@ -58,6 +58,17 @@ app.use('/api/backtest', authRequired, backtestRouter); // 回测需要认证
 // 健康检查
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// 登录获取 token（开发模式：固定密码，生产模式需改为真实认证）
+const LOGIN_PASSWORD = process.env.LOGIN_PASSWORD || 'admin';
+app.post('/api/login', (req, res) => {
+  const { password } = req.body;
+  if (password !== LOGIN_PASSWORD) {
+    return res.status(401).json({ success: false, error: 'Invalid password' });
+  }
+  const token = createToken({ role: 'admin', iat: Date.now() / 1000, exp: Date.now() / 1000 + 86400 * 7 });
+  res.json({ success: true, token });
 });
 
 // 启动任务调度器

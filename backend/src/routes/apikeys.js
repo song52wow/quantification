@@ -38,7 +38,7 @@ function getActiveApiKey() {
 // 获取所有 API Keys
 router.get('/', (req, res) => {
   try {
-    const keys = db.prepare('SELECT id, exchange, remark, is_active, created_at, updated_at FROM api_keys ORDER BY created_at DESC').all();
+    const keys = db.prepare('SELECT id, exchange, remark, simulated, is_active, created_at, updated_at FROM api_keys ORDER BY created_at DESC').all();
     // 不返回明文密钥
     res.json({ success: true, data: keys });
   } catch (error) {
@@ -174,15 +174,12 @@ router.post('/test', (req, res) => {
   try {
     const { api_key, secret_key, passphrase, simulated } = req.body;
 
-    if (simulated) {
-      return res.json({ success: true, message: '模拟模式连接成功' });
-    }
-
     if (!api_key || !secret_key) {
       return res.status(400).json({ success: false, error: 'API Key 和 Secret Key 不能为空' });
     }
 
-    const okxService = new OKXService({ apiKey: api_key, secretKey: secret_key, passphrase, simulated: false });
+    // simulated=true 时发送 x-simulated-trading: 1 header 给 OKX 模拟盘
+    const okxService = new OKXService({ apiKey: api_key, secretKey: secret_key, passphrase, simulated: !!simulated });
 
     okxService.testConnection().then(result => {
       res.json(result);

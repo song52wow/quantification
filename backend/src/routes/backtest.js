@@ -10,7 +10,7 @@ const indicatorService = new IndicatorService();
 // 执行回测
 router.post('/run', async (req, res) => {
   try {
-    const {
+    let {
       task_id,
       symbol,
       interval = '1H',

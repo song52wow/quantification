@@ -35,6 +35,74 @@ function getActiveApiKey() {
   };
 }
 
+// 持仓概览（必须在 /:id 之前）
+router.get('/positions/overview', async (req, res) => {
+  try {
+    const filledOrders = db.prepare(`
+      SELECT symbol, side, SUM(filled_qty) as total_qty, AVG(avg_fill_price) as avg_cost
+      FROM orders
+      WHERE status = 'filled'
+      GROUP BY symbol, side
+    `).all();
+
+    const positions = filledOrders.map(order => {
+      const qty = order.total_qty || 0;
+      const avgCost = order.avg_cost || 0;
+      return {
+        symbol: order.symbol,
+        side: order.side,
+        quantity: qty,
+        avg_cost: avgCost,
+        market_value: qty * avgCost,
+        unrealized_pnl: 0,
+      };
+    });
+
+    res.json({ success: true, data: positions });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// PnL 汇总（必须在 /:id 之前）
+router.get('/pnl/summary', (req, res) => {
+  try {
+    const todayPnl = db.prepare(`
+      SELECT COALESCE(SUM(realized_pnl), 0) as total
+      FROM orders
+      WHERE closed_at >= date('now', 'start of day')
+        AND realized_pnl IS NOT NULL
+    `).get();
+
+    const totalPnl = db.prepare(`
+      SELECT COALESCE(SUM(realized_pnl), 0) as total
+      FROM orders
+      WHERE realized_pnl IS NOT NULL
+    `).get();
+
+    const orderStats = db.prepare(`
+      SELECT
+        COUNT(*) as total_orders,
+        SUM(CASE WHEN status = 'filled' THEN 1 ELSE 0 END) as filled_orders,
+        SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) as closed_orders
+      FROM orders
+    `).get();
+
+    res.json({
+      success: true,
+      data: {
+        today_realized_pnl: todayPnl?.total || 0,
+        total_realized_pnl: totalPnl?.total || 0,
+        total_orders: orderStats?.total_orders || 0,
+        filled_orders: orderStats?.filled_orders || 0,
+        closed_orders: orderStats?.closed_orders || 0,
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 // 获取所有订单
 router.get('/', (req, res) => {
   try {
@@ -184,11 +252,20 @@ router.post('/:id/close', async (req, res) => {
         closeResult = await okxService.marketBuy(order.symbol, closeQty);
       }
 
-      // 计算已实现 PnL（简化版：忽略手续费）
-      const exitPrice = closeResult.avgPrice || order.price;
+      // 查询成交详情获取实际均价
+      let exitPrice = order.price;
+      try {
+        const filledOrder = await okxService.getOrder(order.symbol, closeResult.orderId);
+        if (filledOrder && filledOrder.avgPrice && Number(filledOrder.avgPrice) > 0) {
+          exitPrice = Number(filledOrder.avgPrice);
+        }
+      } catch (e) {
+        // 查询失败回退到订单记录价格
+      }
+
       const entryPrice = order.avg_fill_price || order.entry_price || order.price;
       const qty = order.filled_qty || order.quantity;
-      const realizedPnl = (exitPrice - entryPrice) * qty * (order.side === 'sell' ? 1 : 1);
+      const realizedPnl = (exitPrice - entryPrice) * qty * (order.side === 'sell' ? -1 : 1);
 
       // 更新订单状态
       db.prepare(`
@@ -219,79 +296,6 @@ router.post('/:id/close', async (req, res) => {
 
       return res.status(500).json({ success: false, error: `平仓失败: ${closeError.message}` });
     }
-  } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// 持仓概览
-router.get('/positions/overview', async (req, res) => {
-  try {
-    // 从数据库聚合当前持仓
-    const filledOrders = db.prepare(`
-      SELECT symbol, side, SUM(filled_qty) as total_qty, AVG(avg_fill_price) as avg_cost
-      FROM orders
-      WHERE status = 'filled'
-      GROUP BY symbol, side
-    `).all();
-
-    // 获取当前价格（需要外部价格数据，这里简化处理）
-    const positions = filledOrders.map(order => {
-      const qty = order.total_qty || 0;
-      const avgCost = order.avg_cost || 0;
-      return {
-        symbol: order.symbol,
-        side: order.side,
-        quantity: qty,
-        avg_cost: avgCost,
-        market_value: qty * avgCost, // 简化计算
-        unrealized_pnl: 0, // 需要实时价格
-      };
-    });
-
-    res.json({ success: true, data: positions });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// PnL 汇总
-router.get('/pnl/summary', (req, res) => {
-  try {
-    // 当日已实现 PnL
-    const todayPnl = db.prepare(`
-      SELECT COALESCE(SUM(realized_pnl), 0) as total
-      FROM orders
-      WHERE closed_at >= date('now', 'start of day')
-        AND realized_pnl IS NOT NULL
-    `).get();
-
-    // 历史累计 PnL
-    const totalPnl = db.prepare(`
-      SELECT COALESCE(SUM(realized_pnl), 0) as total
-      FROM orders
-      WHERE realized_pnl IS NOT NULL
-    `).get();
-
-    // 订单统计
-    const orderStats = db.prepare(`
-      SELECT
-        COUNT(*) as total_orders,
-        SUM(CASE WHEN status = 'filled' THEN 1 ELSE 0 END) as filled_orders,
-        SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) as closed_orders
-      FROM orders
-    `).get();
-
-    res.json({
-      success: true,
-      data: {
-        today_realized_pnl: todayPnl?.total || 0,
-        total_realized_pnl: totalPnl?.total || 0,
-        total_orders: orderStats?.total_orders || 0,
-        filled_orders: orderStats?.filled_orders || 0,
-        closed_orders: orderStats?.closed_orders || 0,
-      }
-    });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }

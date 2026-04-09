@@ -7,6 +7,7 @@ class OKXService {
     this.secretKey = config.secretKey;
     this.passphrase = config.passphrase;
     this.baseURL = 'https://www.okx.com';
+    // simulated=true 表示 OKX 模拟盘，需要发送 x-simulated-trading: 1 header
     this.simulated = config.simulated || false;
   }
 
@@ -22,22 +23,27 @@ class OKXService {
     const timestamp = new Date().toISOString();
     const signature = this._sign(timestamp, method, requestPath, body);
 
-    return {
+    const headers = {
       'Content-Type': 'application/json',
+      'Accept': 'application/json',
       'OK-ACCESS-KEY': this.apiKey,
       'OK-ACCESS-SIGN': signature,
       'OK-ACCESS-TIMESTAMP': timestamp,
       'OK-ACCESS-PASSPHRASE': this.passphrase,
     };
+
+    // OKX 模拟盘必须带此 header，否则 401
+    if (this.simulated) {
+      headers['x-simulated-trading'] = '1';
+    }
+
+    return headers;
   }
 
   // 发送请求
   async _request(method, requestPath, body = null) {
-    if (this.simulated) {
-      return this._simulateRequest(method, requestPath, body);
-    }
-
-    const headers = this._getHeaders(method, requestPath, body ? JSON.stringify(body) : '');
+    const bodyStr = body ? JSON.stringify(body) : '';
+    const headers = this._getHeaders(method, requestPath, bodyStr);
     const url = this.baseURL + requestPath;
 
     try {
@@ -45,11 +51,18 @@ class OKXService {
         method,
         url,
         headers,
-        data: body,
+        data: bodyStr || undefined,
         timeout: 10000,
       });
       return response.data;
     } catch (error) {
+      const okxErr = error.response?.data;
+      if (okxErr) {
+        console.error('OKX API Error:', JSON.stringify(okxErr));
+        const errMsg = okxErr.msg || okxErr.error_message || error.message;
+        const errCode = okxErr.code || '';
+        throw new Error(`OKX ${errCode}: ${errMsg}`);
+      }
       console.error('OKX API Error:', error.message);
       throw error;
     }
@@ -161,12 +174,12 @@ class OKXService {
       orderBody.px = price.toString();
     }
 
-    const result = await this._request('POST', requestPath, [orderBody]);
+    const result = await this._request('POST', requestPath, orderBody);
 
     if (result.code === '0' && result.data[0]?.sCode === '0') {
       return {
         orderId: result.data[0].ordId,
-        orderIdStr: result.data[0].ordIdStr,
+        orderIdStr: result.data[0].ordIdStr || result.data[0].ordId,
         status: 'success',
       };
     }
@@ -208,7 +221,7 @@ class OKXService {
 
     if (result.code === '0' && result.data[0]?.sCode === '0') {
       return {
-        algoOrderId: result.data[0].ordId,
+        algoOrderId: result.data[0].algoId || result.data[0].ordId,
         status: 'success',
       };
     }
@@ -219,7 +232,6 @@ class OKXService {
   // 现货下单
   async placeOrder(symbol, side, orderType, price, quantity, takeProfitPrice = null, stopLossPrice = null) {
     const requestPath = '/api/v5/trade/order';
-    const instId = symbol.replace('-', '-');
 
     // 构建止盈止损参数
     const orderBody = {
@@ -242,12 +254,12 @@ class OKXService {
       orderBody.slOrdPx = stopLossPrice?.toString() || '-1';
     }
 
-    const result = await this._request('POST', requestPath, [orderBody]);
+    const result = await this._request('POST', requestPath, orderBody);
 
     if (result.code === '0' && result.data[0]?.sCode === '0') {
       return {
         orderId: result.data[0].ordId,
-        orderIdStr: result.data[0].ordIdStr,
+        orderIdStr: result.data[0].ordIdStr || result.data[0].ordId,
         status: 'success',
       };
     }
@@ -295,10 +307,10 @@ class OKXService {
   // 撤销订单
   async cancelOrder(symbol, orderId) {
     const requestPath = '/api/v5/trade/cancel-order';
-    const result = await this._request('POST', requestPath, [{
+    const result = await this._request('POST', requestPath, {
       instId: symbol,
       ordId: orderId,
-    }]);
+    });
 
     if (result.code === '0' && result.data[0]?.sCode === '0') {
       return { success: true };
