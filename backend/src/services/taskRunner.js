@@ -193,24 +193,32 @@ function isEmergencyStop() {
 // 风控检查：下单前校验
 async function riskCheck(task, orderAmount, okxService) {
   const config = getSystemConfig();
+  const checks = [];
 
   // 1. 检查紧急停止
-  if (isEmergencyStop()) {
+  const isEmergency = isEmergencyStop();
+  checks.push({ name: 'emergency_stop', passed: !isEmergency, detail: isEmergency ? '紧急停止已激活' : '正常' });
+  if (isEmergency) {
+    logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
     throw new Error('Emergency stop is active. All trading is halted.');
   }
 
   // 2. 检查每日亏损熔断
   if (config.max_daily_loss_usdt > 0) {
     const todayPnl = getTodayRealizedPnl();
-    if (todayPnl <= -config.max_daily_loss_usdt) {
-      // 暂停所有任务
+    const pnlPassed = todayPnl > -config.max_daily_loss_usdt;
+    checks.push({ name: 'daily_loss', passed: pnlPassed, detail: `今日PnL: ${todayPnl.toFixed(2)}, 阈值: -${config.max_daily_loss_usdt}` });
+    if (!pnlPassed) {
       dbModule.db.prepare(`
         UPDATE tasks SET status = 'paused_risk', updated_at = datetime('now')
         WHERE status = 'running'
       `).run();
       logAudit('daily_loss_circuit_breaker', { todayPnl, threshold: config.max_daily_loss_usdt });
+      logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
       throw new Error(`Daily loss circuit breaker triggered: ${todayPnl} <= -${config.max_daily_loss_usdt}`);
     }
+  } else {
+    checks.push({ name: 'daily_loss', passed: true, detail: '未配置日亏损限制' });
   }
 
   // 3. 检查任务仓位上限
@@ -222,24 +230,39 @@ async function riskCheck(task, orderAmount, okxService) {
     const maxTaskPosition = Number(riskConfig.max_task_position_usdt || 0);
     if (maxTaskPosition > 0) {
       const currentExposure = getTaskExposure(task.id, task.symbol);
-      if (currentExposure + orderAmount > maxTaskPosition) {
+      const positionPassed = currentExposure + orderAmount <= maxTaskPosition;
+      checks.push({ name: 'task_position', passed: positionPassed, detail: `当前敞口: ${currentExposure.toFixed(2)}, 下单: ${orderAmount.toFixed(2)}, 上限: ${maxTaskPosition}` });
+      if (!positionPassed) {
+        logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
         throw new Error(`Task position limit exceeded: ${currentExposure + orderAmount} > ${maxTaskPosition}`);
       }
+    } else {
+      checks.push({ name: 'task_position', passed: true, detail: '未配置任务仓位限制' });
     }
+  } else {
+    checks.push({ name: 'task_position', passed: true, detail: '无风控配置' });
   }
 
   // 4. 检查全局仓位上限
   if (config.max_global_exposure_usdt > 0) {
     const globalExposure = getGlobalExposure();
-    if (globalExposure + orderAmount > config.max_global_exposure_usdt) {
+    const globalPassed = globalExposure + orderAmount <= config.max_global_exposure_usdt;
+    checks.push({ name: 'global_exposure', passed: globalPassed, detail: `全局敞口: ${globalExposure.toFixed(2)}, 下单: ${orderAmount.toFixed(2)}, 上限: ${config.max_global_exposure_usdt}` });
+    if (!globalPassed) {
+      logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
       throw new Error(`Global exposure limit exceeded: ${globalExposure + orderAmount} > ${config.max_global_exposure_usdt}`);
     }
+  } else {
+    checks.push({ name: 'global_exposure', passed: true, detail: '未配置全局仓位限制' });
   }
 
   // 5. 检查余额
   const balance = await okxService.getBalance();
-  const minBalanceBuffer = 10; // 保留 10 USDT 缓冲
-  if (task.side === 'buy' && Number(balance.available) < orderAmount + minBalanceBuffer) {
+  const minBalanceBuffer = 10;
+  const balancePassed = task.side !== 'buy' || Number(balance.available) >= orderAmount + minBalanceBuffer;
+  checks.push({ name: 'balance', passed: balancePassed, detail: `可用: ${balance.available} USDT, 需要: ${(orderAmount + minBalanceBuffer).toFixed(2)} USDT (含10缓冲)` });
+  if (!balancePassed) {
+    logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
     throw new Error(`Insufficient balance: available ${balance.available}, required ${orderAmount}`);
   }
 
@@ -247,10 +270,18 @@ async function riskCheck(task, orderAmount, okxService) {
   const baseCcy = task.symbol.split('-')[0];
   if (task.side === 'buy') {
     const baseBalance = await okxService.getAssetBalance(baseCcy);
-    if (Number(baseBalance.all) > 0) {
+    const positionEmpty = Number(baseBalance.all) <= 0;
+    checks.push({ name: 'existing_position', passed: positionEmpty, detail: `${baseCcy} 余额: ${baseBalance.all}` });
+    if (!positionEmpty) {
+      logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
       throw new Error(`Existing spot position detected: ${baseCcy} balance is ${baseBalance.all}`);
     }
+  } else {
+    checks.push({ name: 'existing_position', passed: true, detail: '卖出方向跳过持仓检查' });
   }
+
+  // 全部通过
+  logTask(task.id, 'info', 'risk_check', `风控检查全部通过 (${checks.length} 项)`, { checks, orderAmount });
 }
 
 // 轮询等待订单确认
@@ -448,14 +479,15 @@ function evaluateCondition(condition, indicators, currentPrice) {
         if (atrVal !== undefined) sum += atrVal;
       }
       const avgATR = sum / avgPeriod;
-      const threshold = avgATR * (value || 1.2);
+      const atrRatio = avgATR > 0 ? currentATR / avgATR : 0;
+      const threshold = value || 1.2;
 
-      const result = currentATR < threshold;
+      const result = atrRatio < threshold;
       return {
         valid: true,
         result,
-        indicatorValue: currentATR,
-        display: `ATR ${currentATR?.toFixed(2)} ${result ? '<' : '>='} 平均×${value} (${threshold?.toFixed(2)})`
+        indicatorValue: atrRatio,
+        display: `ATR比值 ${atrRatio?.toFixed(4)} (当前${currentATR?.toFixed(2)}/均值${avgATR?.toFixed(2)}) ${result ? '<' : '>='} ${threshold}`
       };
     }
     // 布林带
@@ -484,22 +516,32 @@ function evaluateCondition(condition, indicators, currentPrice) {
 
       const upperBB = ema + stdDev * multiplier;
       const lowerBB = ema - stdDev * multiplier;
+      const bbPosition = upperBB !== lowerBB ? (currentPrice - lowerBB) / (upperBB - lowerBB) : 0.5;
+      const bbWidth = (upperBB - lowerBB) / ema * 100;
 
-      if (value === 'upper') {
-        indicatorValue = upperBB;
-        displayValue = upperBB?.toFixed(2);
-      } else if (value === 'lower') {
-        indicatorValue = lowerBB;
-        displayValue = lowerBB?.toFixed(2);
-      } else if (value === 'middle') {
-        indicatorValue = ema;
-        displayValue = ema?.toFixed(2);
-      } else if (value === 'position') {
-        indicatorValue = upperBB !== lowerBB ? (currentPrice - lowerBB) / (upperBB - lowerBB) : 0.5;
-        displayValue = indicatorValue?.toFixed(2);
-      } else if (value === 'width') {
-        indicatorValue = (upperBB - lowerBB) / ema * 100;
-        displayValue = `${indicatorValue?.toFixed(2)}%`;
+      // BB 的 value 可以是 'upper'/'lower'/'middle'/'position'/'width'（选择型）
+      // 也可以是数值阈值，配合 operator 做位置比较（如 BB position < 0.3）
+      const bbSelectValues = ['upper', 'lower', 'middle', 'position', 'width'];
+      if (bbSelectValues.includes(value)) {
+        // 选择型：value 指定返回哪个 BB 值，operator 用 '=' 表示直接返回
+        switch (value) {
+          case 'upper': indicatorValue = upperBB; displayValue = upperBB?.toFixed(2); break;
+          case 'lower': indicatorValue = lowerBB; displayValue = lowerBB?.toFixed(2); break;
+          case 'middle': indicatorValue = ema; displayValue = ema?.toFixed(2); break;
+          case 'position': indicatorValue = bbPosition; displayValue = `位置: ${bbPosition?.toFixed(4)} (0=下轨,1=上轨)`; break;
+          case 'width': indicatorValue = bbWidth; displayValue = `带宽: ${bbWidth?.toFixed(2)}%`; break;
+        }
+        // 选择型不走通用比较，直接返回 true
+        return {
+          valid: true,
+          result: true,
+          indicatorValue,
+          display: `BB ${displayValue}`
+        };
+      } else {
+        // 数值比较型：用 position 作为指标值，与 value 做 operator 比较
+        indicatorValue = bbPosition;
+        displayValue = `位置: ${bbPosition?.toFixed(4)}`;
       }
       break;
     }
@@ -517,15 +559,26 @@ function evaluateCondition(condition, indicators, currentPrice) {
         return { valid: true, result: false, indicatorValue: null, display: `ADX 数据不可用 (sync-indicator 未提供)` };
       }
 
-      const adxThreshold = params?.adxThreshold || 20;
+      // 用外部传入的 operator 和 value 做 ADX 比较
+      // 同时检查 +DI > -DI（趋势方向确认）
       const diThreshold = params?.diThreshold || 25;
+      const plusDIOk = plusDI !== undefined && plusDI > diThreshold;
 
-      const result = (adx > adxThreshold) && (plusDI > diThreshold);
+      let adxResult = false;
+      switch (operator) {
+        case '>': adxResult = adx > value; break;
+        case '<': adxResult = adx < value; break;
+        case '>=': adxResult = adx >= value; break;
+        case '<=': adxResult = adx <= value; break;
+        default: adxResult = adx > (params?.adxThreshold || 20); break;
+      }
+
+      const result = adxResult && plusDIOk;
       return {
         valid: true,
         result,
         indicatorValue: adx,
-        display: `ADX ${adx?.toFixed(2)} > ${adxThreshold} 且 +DI ${plusDI?.toFixed(2)} > ${diThreshold}`
+        display: `ADX ${adx?.toFixed(2)} ${operator} ${value} ${adxResult ? '✓' : '✗'} 且 +DI ${plusDI?.toFixed(2)} > ${diThreshold} ${plusDIOk ? '✓' : '✗'}`
       };
     }
     default:
@@ -756,7 +809,28 @@ async function executeTask(task) {
     const atrPeriod = strategyConfig.atrPeriod || 14;
     const atrValue = latest[`atr_${atrPeriod}`]; // 获取 ATR 值
 
-    logTask(task.id, 'info', 'data', `Current price: ${currentPrice}, Entry low: ${entryBarLow}, ATR: ${atrValue}`, { indicators: latest });
+    logTask(task.id, 'info', 'data', `当前价格: ${currentPrice}, K线最低: ${entryBarLow}, ATR(${atrPeriod}): ${atrValue}`, {
+      currentPrice,
+      entryBarLow,
+      atrValue,
+      atrPeriod,
+      open: latest.open,
+      high: latest.high,
+      low: latest.low,
+      close: latest.close,
+      volume: latest.volume,
+      ema_20: latest.ema_20,
+      ema_50: latest.ema_50,
+      rsi_14: latest.rsi_14,
+      macd: latest.macd,
+      macd_signal: latest.macd_signal,
+      macd_histogram: latest.macd_histogram,
+      adx_14: latest.adx_14,
+      plus_di_14: latest.plus_di_14,
+      minus_di_14: latest.minus_di_14,
+      bb_upper: latest.bb_upper,
+      bb_lower: latest.bb_lower,
+    });
 
     // 2. 检查防抖：避免重复下单
     const recentOrders = dbModule.db.prepare(`
@@ -765,7 +839,11 @@ async function executeTask(task) {
     `).all(task.id);
 
     if (recentOrders.length > 0) {
-      logTask(task.id, 'info', 'debounce', 'Recent order exists, skipping');
+      const debounceInfo = recentOrders.map(o => `${o.symbol} ${o.side} ${o.status} @ ${o.created_at}`).join(', ');
+      logTask(task.id, 'info', 'debounce', `防抖跳过: 5分钟内存在活跃订单 [${debounceInfo}]`, {
+        recentOrderCount: recentOrders.length,
+        orders: recentOrders.map(o => ({ id: o.id, symbol: o.symbol, side: o.side, status: o.status, created_at: o.created_at }))
+      });
       return;
     }
 
@@ -773,11 +851,28 @@ async function executeTask(task) {
     const signal = evaluateStrategy(task, indicatorData, currentPrice);
     const conditionDetails = signal.conditionDetails || [];
     const logic = signal.logic || 'AND';
+
+    // 逐项条件评估详情日志
+    if (conditionDetails.length > 0) {
+      const conditionSummary = conditionDetails.map((c, i) => {
+        const status = c.matched ? '✓' : '✗';
+        return `  ${status} [${i+1}] ${c.indicator} ${c.operator} ${c.threshold} → 实际值: ${c.actualValue !== null && c.actualValue !== undefined ? Number(c.actualValue).toFixed(4) : 'N/A'}`;
+      }).join('\n');
+      logTask(task.id, 'info', 'condition_eval', `条件评估 (${logic}):\n${conditionSummary}`, {
+        conditions: conditionDetails,
+        logic,
+        triggered: signal.triggered,
+      });
+    }
+
     logTask(task.id, 'info', 'signal', signal.reason, {
       triggered: signal.triggered,
       conditions: conditionDetails,
       logic,
       currentPrice,
+      entryBarLow,
+      atrValue,
+      indicatorCount: indicatorData.length,
     });
 
     // 获取通知级别
@@ -800,6 +895,17 @@ async function executeTask(task) {
         UPDATE tasks SET last_run_at = datetime('now'), last_signal = ?, consecutive_failures = 0
         WHERE id = ?
       `).run(signal.reason, task.id);
+
+      // 记录未触发原因的详细日志
+      const failedConditions = conditionDetails.filter(c => !c.matched);
+      if (failedConditions.length > 0) {
+        logTask(task.id, 'info', 'signal_not_met', `信号未触发，不满足条件: ${failedConditions.map(c => `${c.indicator} ${c.operator} ${c.threshold} (实际: ${c.actualValue !== null && c.actualValue !== undefined ? Number(c.actualValue).toFixed(4) : 'N/A'})`).join(', ')}`, {
+          failedConditions,
+          allConditions: conditionDetails,
+          logic,
+          currentPrice,
+        });
+      }
       return;
     }
 
@@ -815,7 +921,16 @@ async function executeTask(task) {
 
     // 4. 计算止盈止损价格
     const { takeProfitPrice, stopLossPrice } = calculateTPSLPrices(task, currentPrice, entryBarLow, atrValue);
-    logTask(task.id, 'info', 'tp_sl', `Mode: ${task.tp_sl_mode || 'mode_a'}, Stop loss: ${stopLossPrice}, ATR: ${atrValue}`);
+    const tpSlMode = task.tp_sl_mode || 'mode_a';
+    const atrMult = tpSlMode === 'mode_a' ? 2 : 3;
+    logTask(task.id, 'info', 'tp_sl', `止盈止损计算 [${tpSlMode}]: 止损=${stopLossPrice?.toFixed(2) || '无'} (K线最低${entryBarLow?.toFixed(2)} × ${(1 - (tpSlMode === 'mode_a' ? 0.2 : 0.3)/100).toFixed(4)}), ATR=${atrValue?.toFixed(2)}, 动态止盈=ATR×${atrMult}`, {
+      mode: tpSlMode,
+      stopLossPrice,
+      takeProfitPrice,
+      entryBarLow,
+      atrValue,
+      atrMultiplier: atrMult,
+    });
 
     // 5. 计算订单数量
     const quantity = calculateQuantity(task, currentPrice);
@@ -838,9 +953,16 @@ async function executeTask(task) {
     const orderAmount = orderPrice * quantity;
     await riskCheck(task, orderAmount, okxService);
 
-    logTask(task.id, 'info', 'order', `Placing ${task.side} order: ${quantity} @ ${orderPrice}`, {
+    logTask(task.id, 'info', 'order', `下单: ${task.side} ${quantity} @ ${orderPrice} (${task.order_type}), 金额: ${(orderPrice * quantity).toFixed(2)} USDT`, {
+      side: task.side,
+      orderType: task.order_type,
+      price: orderPrice,
+      quantity,
+      amount: orderPrice * quantity,
       takeProfitPrice,
       stopLossPrice,
+      priceType: task.price_type,
+      priceValue: task.price_value,
     });
 
     // 8. 下单（分主单和 TP/SL 两阶段）
@@ -1001,25 +1123,30 @@ function startTaskScheduler() {
 
   // 每分钟执行一次所有运行中的任务
   cron.schedule('* * * * *', async () => {
-    console.log('[Scheduler] Checking running tasks...');
+    const cycleStart = Date.now();
+    console.log(`[Scheduler] ===== 调度周期开始 ${new Date().toISOString()} =====`);
 
     // 1. 检查并执行运行中的任务信号
     const runningTasks = dbModule.db.prepare(`
       SELECT * FROM tasks WHERE status = 'running'
     `).all();
 
-    console.log(`[Scheduler] Found ${runningTasks.length} running tasks`);
+    console.log(`[Scheduler] 发现 ${runningTasks.length} 个运行中任务`);
 
     for (const task of runningTasks) {
       try {
+        console.log(`[Scheduler] 执行任务: ${task.name} (${task.symbol} ${task.side} ${task.interval})`);
         await executeTask(task);
       } catch (error) {
-        console.error(`Error executing task ${task.id}:`, error.message);
+        console.error(`[Scheduler] 任务 ${task.name} 执行异常:`, error.message);
       }
     }
 
     // 2. 检查持仓订单的止盈止损
     await checkPendingOrders();
+
+    const elapsed = Date.now() - cycleStart;
+    console.log(`[Scheduler] ===== 调度周期完成, 耗时: ${elapsed}ms =====`);
   });
 }
 
@@ -1115,7 +1242,7 @@ async function checkPendingOrders() {
             WHERE id = ?
           `).run(newTrailingStop, highestPrice, order.id);
 
-          console.log(`[CheckOrders] Order ${order.id} trailing stop updated to ${newTrailingStop}`);
+          console.log(`[CheckOrders] Order ${order.id} 止盈线更新: ${order.trailing_stop_price?.toFixed(2) || '无'} → ${newTrailingStop.toFixed(2)} (最高价: ${highestPrice.toFixed(2)}, ATR×${atrMultiplier})`);
         }
       }
 
