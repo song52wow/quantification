@@ -42,8 +42,7 @@ class TelegramService {
     try {
       const row = db.prepare('SELECT * FROM notification_config WHERE id = 1').get();
       if (row) {
-        // 环境变量优先于数据库存储的 token，支持 token 轮换
-        this.botToken = process.env.TELEGRAM_BOT_TOKEN || row.telegram_bot_token;
+        this.botToken = process.env.TELEGRAM_BOT_TOKEN;
         return {
           enabled: row.telegram_enabled === 1,
           channelId: row.telegram_channel_id,
@@ -87,9 +86,45 @@ class TelegramService {
       db.prepare(`
         INSERT INTO notification_config (id, telegram_enabled, telegram_channel_id, telegram_bot_token, notify_level)
         VALUES (1, ?, ?, ?, ?)
-      `).run(enabled ? 1 : 0, channelId || null, process.env.TELEGRAM_BOT_TOKEN || null, level);
+      `).run(enabled ? 1 : 0, channelId || null, null, level);
     }
     return this.loadConfig();
+  }
+
+  async sendCriticalAlert({ title, content, source, payload }) {
+    const config = this.loadConfig();
+    if (!config.enabled || !config.channelId) {
+      return { success: false, reason: 'not_configured' };
+    }
+    const token = this.getBotToken();
+    if (!token) {
+      return { success: false, reason: 'no_token' };
+    }
+
+    const { chat_id, thread_id } = this.parseChatId(config.channelId);
+    const text = [
+      '*CRITICAL ALERT*',
+      `Source: ${this.escapeMarkdown(source || 'system')}`,
+      `Title: ${this.escapeMarkdown(title || 'Critical alert')}`,
+      content ? `Content: ${this.escapeMarkdown(content)}` : '',
+      payload ? `Payload: ${this.escapeMarkdown(JSON.stringify(payload).slice(0, 1200))}` : '',
+    ].filter(Boolean).join('\n');
+
+    const requestBody = { chat_id, text, parse_mode: 'MarkdownV2' };
+    if (thread_id) requestBody.message_thread_id = thread_id;
+
+    try {
+      const response = await axios.post(
+        `https://api.telegram.org/bot${token}/sendMessage`,
+        requestBody,
+        { timeout: 10000 }
+      );
+      return response.data?.ok
+        ? { success: true }
+        : { success: false, reason: response.data?.description || 'telegram_failed' };
+    } catch (error) {
+      return { success: false, reason: error.message };
+    }
   }
 
   // 测试连接

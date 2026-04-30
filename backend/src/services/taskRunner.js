@@ -4,10 +4,24 @@ const dbModule = require('../models/db');
 const OKXService = require('./okx');
 const IndicatorService = require('./indicator');
 const telegramService = require('./telegram');
-const CryptoJS = require('crypto-js');
+const crypto = require('crypto');
+const riskEngine = require('./riskEngine');
+const { createAlert } = require('./alerts');
+const { logAudit } = require('./audit');
+const { getActiveApiKey } = require('./apiKeyStore');
 
 // 全局指标服务实例
 const indicatorService = new IndicatorService();
+let okxServiceCache = null;
+
+function getOkxService(apiKey) {
+  if (!apiKey) return null;
+  const cacheKey = `${apiKey.exchange}:${apiKey.apiKey}:${apiKey.simulated ? 'sim' : 'real'}:${apiKey.offlineSimulated ? 'offline' : 'online'}`;
+  if (!okxServiceCache || okxServiceCache.cacheKey !== cacheKey) {
+    okxServiceCache = { cacheKey, service: new OKXService(apiKey) };
+  }
+  return okxServiceCache.service;
+}
 
 // 指标数据缓存（用于 sync-indicator 故障时的降级模式）
 let indicatorCache = {
@@ -74,38 +88,21 @@ function isDegradedMode() {
   return circuitBreaker.mode === 'degraded';
 }
 
-// 获取加密密钥
-function getEncryptionKey() {
-  const key = process.env.ENCRYPTION_KEY;
-  if (!key) {
-    throw new Error('ENCRYPTION_KEY environment variable is required but not set');
-  }
-  return key;
+function hashSignal(input) {
+  return crypto.createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 12);
 }
 
-// 解密 API Key
-function decrypt(ciphertext) {
-  const key = getEncryptionKey();
-  try {
-    const bytes = CryptoJS.AES.decrypt(ciphertext, key);
-    return bytes.toString(CryptoJS.enc.Utf8);
-  } catch (e) {
-    return null;
-  }
+function getBarTime(latest) {
+  return latest.time || latest.ts || latest.timestamp || latest.datetime || new Date().toISOString().slice(0, 16);
 }
 
-// 获取激活的 API Key
-function getActiveApiKey() {
-  const row = dbModule.db.prepare('SELECT * FROM api_keys WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1').get();
-  if (!row) return null;
-
-  return {
-    apiKey: decrypt(row.api_key),
-    secretKey: decrypt(row.secret_key),
-    passphrase: row.passphrase ? decrypt(row.passphrase) : null,
-    exchange: row.exchange,
-    simulated: row.simulated === 1,
-  };
+function buildClientOrderId(task, latest, signal) {
+  const raw = `${task.id}-${task.symbol}-${task.side}-${getBarTime(latest)}-${hashSignal({
+    strategy: task.strategy_config,
+    reason: signal.reason,
+    price: latest.close,
+  })}`;
+  return raw.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32);
 }
 
 // 记录日志
@@ -115,173 +112,6 @@ function logTask(taskId, level, eventType, content, data = null) {
     INSERT INTO task_logs (id, task_id, level, event_type, content, data)
     VALUES (?, ?, ?, ?, ?, ?)
   `).run(id, taskId, level, eventType, content, data ? JSON.stringify(data) : null);
-}
-
-// ========== 风控辅助函数 ==========
-
-// 获取系统配置
-function getSystemConfig() {
-  let config = dbModule.db.prepare('SELECT * FROM system_config WHERE id = 1').get();
-  if (!config) {
-    // 初始化默认配置
-    dbModule.db.prepare(`
-      INSERT OR IGNORE INTO system_config (id, max_global_exposure_usdt, max_daily_loss_usdt, emergency_stop)
-      VALUES (1, 0, 0, 0)
-    `).run();
-    config = dbModule.db.prepare('SELECT * FROM system_config WHERE id = 1').get();
-  }
-  return config;
-}
-
-// 记录审计日志
-function logAudit(action, payload, actorId = 'system') {
-  const id = uuidv4();
-  dbModule.db.prepare(`
-    INSERT INTO audit_logs (id, actor_id, action, payload)
-    VALUES (?, ?, ?, ?)
-  `).run(id, actorId, action, JSON.stringify(payload));
-}
-
-// 获取任务当前敞口（USD）
-function getTaskExposure(taskId, symbol) {
-  const orders = dbModule.db.prepare(`
-    SELECT * FROM orders WHERE task_id = ? AND symbol = ? AND status IN ('pending', 'filled')
-  `).all(taskId, symbol);
-
-  let exposure = 0;
-  for (const order of orders) {
-    const filledQty = order.filled_qty || order.quantity || 0;
-    const price = order.avg_fill_price || order.price || 0;
-    exposure += filledQty * price;
-  }
-  return exposure;
-}
-
-// 获取全局敞口（USD）
-function getGlobalExposure() {
-  const orders = dbModule.db.prepare(`
-    SELECT * FROM orders WHERE status IN ('pending', 'filled')
-  `).all();
-
-  let exposure = 0;
-  for (const order of orders) {
-    const filledQty = order.filled_qty || order.quantity || 0;
-    const price = order.avg_fill_price || order.price || 0;
-    exposure += filledQty * price;
-  }
-  return exposure;
-}
-
-// 获取当日已实现亏损
-function getTodayRealizedPnl() {
-  const result = dbModule.db.prepare(`
-    SELECT COALESCE(SUM(realized_pnl), 0) as total_pnl
-    FROM orders
-    WHERE closed_at >= date('now', 'start of day')
-      AND realized_pnl IS NOT NULL
-  `).get();
-
-  return result.total_pnl || 0;
-}
-
-// 检查紧急停止
-function isEmergencyStop() {
-  const config = getSystemConfig();
-  return config.emergency_stop === 1;
-}
-
-// 风控检查：下单前校验
-async function riskCheck(task, orderAmount, okxService) {
-  const config = getSystemConfig();
-  const checks = [];
-
-  // 1. 检查紧急停止
-  const isEmergency = isEmergencyStop();
-  checks.push({ name: 'emergency_stop', passed: !isEmergency, detail: isEmergency ? '紧急停止已激活' : '正常' });
-  if (isEmergency) {
-    logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
-    throw new Error('Emergency stop is active. All trading is halted.');
-  }
-
-  // 2. 检查每日亏损熔断
-  if (config.max_daily_loss_usdt > 0) {
-    const todayPnl = getTodayRealizedPnl();
-    const pnlPassed = todayPnl > -config.max_daily_loss_usdt;
-    checks.push({ name: 'daily_loss', passed: pnlPassed, detail: `今日PnL: ${todayPnl.toFixed(2)}, 阈值: -${config.max_daily_loss_usdt}` });
-    if (!pnlPassed) {
-      dbModule.db.prepare(`
-        UPDATE tasks SET status = 'paused_risk', updated_at = datetime('now')
-        WHERE status = 'running'
-      `).run();
-      logAudit('daily_loss_circuit_breaker', { todayPnl, threshold: config.max_daily_loss_usdt });
-      logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
-      throw new Error(`Daily loss circuit breaker triggered: ${todayPnl} <= -${config.max_daily_loss_usdt}`);
-    }
-  } else {
-    checks.push({ name: 'daily_loss', passed: true, detail: '未配置日亏损限制' });
-  }
-
-  // 3. 检查任务仓位上限
-  if (task.risk_config) {
-    const riskConfig = typeof task.risk_config === 'string'
-      ? JSON.parse(task.risk_config)
-      : task.risk_config;
-
-    const maxTaskPosition = Number(riskConfig.max_task_position_usdt || 0);
-    if (maxTaskPosition > 0) {
-      const currentExposure = getTaskExposure(task.id, task.symbol);
-      const positionPassed = currentExposure + orderAmount <= maxTaskPosition;
-      checks.push({ name: 'task_position', passed: positionPassed, detail: `当前敞口: ${currentExposure.toFixed(2)}, 下单: ${orderAmount.toFixed(2)}, 上限: ${maxTaskPosition}` });
-      if (!positionPassed) {
-        logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
-        throw new Error(`Task position limit exceeded: ${currentExposure + orderAmount} > ${maxTaskPosition}`);
-      }
-    } else {
-      checks.push({ name: 'task_position', passed: true, detail: '未配置任务仓位限制' });
-    }
-  } else {
-    checks.push({ name: 'task_position', passed: true, detail: '无风控配置' });
-  }
-
-  // 4. 检查全局仓位上限
-  if (config.max_global_exposure_usdt > 0) {
-    const globalExposure = getGlobalExposure();
-    const globalPassed = globalExposure + orderAmount <= config.max_global_exposure_usdt;
-    checks.push({ name: 'global_exposure', passed: globalPassed, detail: `全局敞口: ${globalExposure.toFixed(2)}, 下单: ${orderAmount.toFixed(2)}, 上限: ${config.max_global_exposure_usdt}` });
-    if (!globalPassed) {
-      logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
-      throw new Error(`Global exposure limit exceeded: ${globalExposure + orderAmount} > ${config.max_global_exposure_usdt}`);
-    }
-  } else {
-    checks.push({ name: 'global_exposure', passed: true, detail: '未配置全局仓位限制' });
-  }
-
-  // 5. 检查余额
-  const balance = await okxService.getBalance();
-  const minBalanceBuffer = 10;
-  const balancePassed = task.side !== 'buy' || Number(balance.available) >= orderAmount + minBalanceBuffer;
-  checks.push({ name: 'balance', passed: balancePassed, detail: `可用: ${balance.available} USDT, 需要: ${(orderAmount + minBalanceBuffer).toFixed(2)} USDT (含10缓冲)` });
-  if (!balancePassed) {
-    logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
-    throw new Error(`Insufficient balance: available ${balance.available}, required ${orderAmount}`);
-  }
-
-  // 6. 检查真实持仓（防止重复买入）
-  const baseCcy = task.symbol.split('-')[0];
-  if (task.side === 'buy') {
-    const baseBalance = await okxService.getAssetBalance(baseCcy);
-    const positionEmpty = Number(baseBalance.all) <= 0;
-    checks.push({ name: 'existing_position', passed: positionEmpty, detail: `${baseCcy} 余额: ${baseBalance.all}` });
-    if (!positionEmpty) {
-      logTask(task.id, 'warn', 'risk_check', `风控检查详情: ${JSON.stringify(checks)}`, { checks, orderAmount });
-      throw new Error(`Existing spot position detected: ${baseCcy} balance is ${baseBalance.all}`);
-    }
-  } else {
-    checks.push({ name: 'existing_position', passed: true, detail: '卖出方向跳过持仓检查' });
-  }
-
-  // 全部通过
-  logTask(task.id, 'info', 'risk_check', `风控检查全部通过 (${checks.length} 项)`, { checks, orderAmount });
 }
 
 // 轮询等待订单确认
@@ -305,6 +135,141 @@ async function waitForOrderFill(okxService, symbol, orderId, maxRetries = 5) {
   }
 }
 
+async function ensureExchangeProtection({ okxService, task, filledQty, takeProfitPrice, stopLossPrice, clientOrderId, avgFillPrice, orderId = null }) {
+  let lastError = null;
+  if (orderId) {
+    dbModule.db.prepare(`
+      UPDATE orders SET status = 'protecting', protection_status = 'submitting', updated_at = datetime('now')
+      WHERE id = ?
+    `).run(orderId);
+  }
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const algoResult = await okxService.placeAlgoTpSl(
+        task.symbol,
+        task.side,
+        filledQty,
+        takeProfitPrice,
+        stopLossPrice,
+        '-1',
+        '-1',
+        clientOrderId
+      );
+      logTask(task.id, 'info', 'tp_sl_algo', `TP/SL algo order placed: ${algoResult.algoOrderId}`);
+      if (orderId) {
+        dbModule.db.prepare(`
+          UPDATE orders SET status = 'protected', protected_qty = ?, protection_order_id = ?,
+            protection_status = 'protected', updated_at = datetime('now')
+          WHERE id = ?
+        `).run(Number(filledQty || 0), algoResult.algoOrderId, orderId);
+      }
+      return { algoOrderId: algoResult.algoOrderId, flattened: false };
+    } catch (error) {
+      lastError = error;
+      logTask(task.id, 'error', 'tp_sl_failed', `TP/SL attempt ${attempt}/3 failed: ${error.message}`);
+      await new Promise(resolve => setTimeout(resolve, Math.pow(2, attempt - 1) * 1000));
+    }
+  }
+
+  await createAlert('critical', 'taskRunner', 'Exchange stop-loss protection failed', lastError?.message || 'unknown', {
+    taskId: task.id,
+    symbol: task.symbol,
+    side: task.side,
+    filledQty,
+    clientOrderId,
+  });
+
+  try {
+    const closeResult = task.side === 'buy'
+      ? await okxService.marketSell(task.symbol, filledQty)
+      : await okxService.marketBuy(task.symbol, filledQty);
+    const closeInfo = await waitForOrderFill(okxService, task.symbol, closeResult.orderId, 5);
+    const closePrice = Number(closeInfo?.avgPrice) || Number(avgFillPrice);
+    const realizedPnl = (closePrice - Number(avgFillPrice)) * Number(filledQty) * (task.side === 'sell' ? -1 : 1);
+    logAudit('protection_failed_flattened', { taskId: task.id, clientOrderId, closeOrderId: closeResult.orderId, realizedPnl });
+    await createAlert('critical', 'taskRunner', 'Protection failed and position flattened', `Close order ${closeResult.orderId}`, {
+      taskId: task.id,
+      symbol: task.symbol,
+      closePrice,
+      realizedPnl,
+    });
+    return {
+      algoOrderId: null,
+      flattened: true,
+      closeExchangeOrderId: closeResult.orderId,
+      closePrice,
+      realizedPnl,
+      fee: Number(closeInfo?.fee || 0),
+    };
+  } catch (closeError) {
+    logAudit('protection_failed_orphaned', { taskId: task.id, clientOrderId, error: closeError.message });
+    await createAlert('critical', 'taskRunner', 'Protection failed and flatten failed', closeError.message, {
+      taskId: task.id,
+      symbol: task.symbol,
+      clientOrderId,
+    });
+    return { algoOrderId: null, flattened: false, orphaned: true, orphanReason: closeError.message };
+  }
+}
+
+async function syncBalancesToPositions(okxService) {
+  if (!okxService) return;
+  const result = await okxService._request('GET', '/api/v5/account/balance');
+  if (result.code !== '0') throw new Error(result.msg || '获取余额失败');
+  const balances = result.data[0]?.details || [];
+  const upsert = dbModule.db.prepare(`
+    INSERT INTO positions (id, symbol, side, quantity, avg_cost, market_price, unrealized_pnl, asset, last_synced_at, updated_at)
+    VALUES (?, ?, ?, ?, 0, NULL, NULL, ?, datetime('now'), datetime('now'))
+    ON CONFLICT(id) DO UPDATE SET
+      quantity = excluded.quantity,
+      asset = excluded.asset,
+      last_synced_at = datetime('now'),
+      updated_at = datetime('now')
+  `);
+  for (const balance of balances) {
+    const total = Number(balance.totalBal || balance.eq || 0);
+    if (!Number.isFinite(total)) continue;
+    const asset = balance.ccy;
+    upsert.run(`asset-${asset}`, asset === 'USDT' ? 'USDT' : `${asset}-USDT`, asset === 'USDT' ? 'cash' : 'spot', total, asset);
+  }
+}
+
+async function closeOrderOnExchange({ okxService, order, currentPrice, closeReason }) {
+  if (order.exchange_order_id && !okxService) {
+    throw new Error('无可用 API Key，无法执行交易所平仓');
+  }
+
+  dbModule.db.prepare(`
+    UPDATE orders SET status = 'closing', close_reason = ?, updated_at = datetime('now')
+    WHERE id = ?
+  `).run(closeReason, order.id);
+
+  const qty = Number(order.filled_qty || order.quantity || 0);
+  let closeExchangeOrderId = null;
+  let closePrice = Number(currentPrice || order.price || 0);
+  let fee = 0;
+
+  if (okxService && order.exchange_order_id) {
+    const closeResult = order.side === 'buy'
+      ? await okxService.marketSell(order.symbol, qty)
+      : await okxService.marketBuy(order.symbol, qty);
+    closeExchangeOrderId = closeResult.orderId;
+    const closeInfo = await waitForOrderFill(okxService, order.symbol, closeResult.orderId, 5);
+    closePrice = Number(closeInfo?.avgPrice) || closePrice;
+    fee = Number(closeInfo?.fee || 0);
+    logTask(order.task_id, 'info', 'exchange_close', `交易所平仓成功: ${order.side === 'buy' ? '卖出' : '买入'} ${qty}`);
+  }
+
+  const entryPrice = Number(order.avg_fill_price || order.entry_price || order.price || 0);
+  const realizedPnl = (closePrice - entryPrice) * qty * (order.side === 'sell' ? -1 : 1) - fee;
+  dbModule.db.prepare(`
+    UPDATE orders SET status = 'closed', close_price = ?, close_exchange_order_id = ?,
+      realized_pnl = ?, fee = COALESCE(fee, 0) + ?, closed_at = datetime('now'), updated_at = datetime('now')
+    WHERE id = ?
+  `).run(closePrice, closeExchangeOrderId, realizedPnl, fee, order.id);
+  return { closePrice, closeExchangeOrderId, realizedPnl, fee };
+}
+
 // 计算止盈止损价格
 function calculateTPSLPrices(task, currentPrice, entryBarLow = null, atrValue = null) {
   let takeProfitPrice = null;
@@ -316,7 +281,9 @@ function calculateTPSLPrices(task, currentPrice, entryBarLow = null, atrValue = 
   if (entryBarLow && atrValue) {
     // 止损：入场 K 线最低点下方百分比
     const stopLossPercent = mode === 'mode_a' ? 0.2 : 0.3;
-    stopLossPrice = entryBarLow * (1 - stopLossPercent / 100);
+    stopLossPrice = task.side === 'buy'
+      ? entryBarLow * (1 - stopLossPercent / 100)
+      : currentPrice * (1 + stopLossPercent / 100);
 
     // 动态止盈使用 ATR，不设置固定价格（后续动态更新）
     takeProfitPrice = null; // 通过 trailing_stop_price 字段动态管理
@@ -755,7 +722,12 @@ async function executeTask(task) {
     return;
   }
 
-  const okxService = new OKXService(apiKey);
+  if (task.live_confirmed !== undefined && Number(task.live_confirmed) !== 1) {
+    logTask(task.id, 'warn', 'live_confirmed', 'Task is not live-confirmed; refusing to trade real funds');
+    return;
+  }
+
+  const okxService = getOkxService(apiKey);
 
   try {
     // 1. 获取指标数据
@@ -909,6 +881,19 @@ async function executeTask(task) {
       return;
     }
 
+    const clientOrderId = buildClientOrderId(task, latest, signal);
+    const existingClientOrder = dbModule.db.prepare(`
+      SELECT * FROM orders WHERE client_order_id = ?
+    `).get(clientOrderId);
+    if (existingClientOrder) {
+      logTask(task.id, 'info', 'idempotency', `幂等跳过: 已存在 client_order_id=${clientOrderId}`, {
+        clientOrderId,
+        orderId: existingClientOrder.id,
+        status: existingClientOrder.status,
+      });
+      return;
+    }
+
     // signal 级别：信号触发时发 Telegram 通知（always 已在上面发过）
     if (notifyLevel === 'signal') {
       await telegramService.sendLogNotification(task, {
@@ -933,7 +918,7 @@ async function executeTask(task) {
     });
 
     // 5. 计算订单数量
-    const quantity = calculateQuantity(task, currentPrice);
+    let quantity = calculateQuantity(task, currentPrice);
     if (!quantity || quantity <= 0) {
       throw new Error('Invalid quantity');
     }
@@ -949,9 +934,14 @@ async function executeTask(task) {
       }
     }
 
-    // 7. 风控检查（下单前）
+    // 7. 交易所规则规范化 + 风控检查（下单前）
+    quantity = await okxService.normalizeSize(task.symbol, quantity);
+    orderPrice = await okxService.normalizePrice(task.symbol, orderPrice);
+    const normalizedStopLossPrice = stopLossPrice ? await okxService.normalizePrice(task.symbol, stopLossPrice) : null;
+    const normalizedTakeProfitPrice = takeProfitPrice ? await okxService.normalizePrice(task.symbol, takeProfitPrice) : null;
     const orderAmount = orderPrice * quantity;
-    await riskCheck(task, orderAmount, okxService);
+    const riskResult = await riskEngine.checkBeforeOrder({ task, orderAmount, quantity, orderPrice, okxService, currentPrice });
+    logTask(task.id, 'info', 'risk_check', `风控检查全部通过 (${riskResult.checks.length} 项)`, { checks: riskResult.checks, orderAmount });
 
     logTask(task.id, 'info', 'order', `下单: ${task.side} ${quantity} @ ${orderPrice} (${task.order_type}), 金额: ${(orderPrice * quantity).toFixed(2)} USDT`, {
       side: task.side,
@@ -959,8 +949,8 @@ async function executeTask(task) {
       price: orderPrice,
       quantity,
       amount: orderPrice * quantity,
-      takeProfitPrice,
-      stopLossPrice,
+      takeProfitPrice: normalizedTakeProfitPrice,
+      stopLossPrice: normalizedStopLossPrice,
       priceType: task.price_type,
       priceValue: task.price_value,
     });
@@ -970,13 +960,14 @@ async function executeTask(task) {
     let filledQty = quantity;
     let avgFillPrice = orderPrice;
     let algoOrderId = null;
+    let protectionResult = null;
 
     if (task.order_type === 'market') {
       // 8a. 市价主单（不带 TP/SL）
       if (task.side === 'buy') {
-        orderResult = await okxService.placeOrderOnly(task.symbol, 'buy', 'market', null, quantity);
+        orderResult = await okxService.placeOrderOnly(task.symbol, 'buy', 'market', null, quantity, clientOrderId);
       } else {
-        orderResult = await okxService.placeOrderOnly(task.symbol, 'sell', 'market', null, quantity);
+        orderResult = await okxService.placeOrderOnly(task.symbol, 'sell', 'market', null, quantity, clientOrderId);
       }
 
       // 8b. 等待主单成交确认
@@ -995,28 +986,26 @@ async function executeTask(task) {
       avgFillPrice = Number(filledOrder.avgPrice) || orderPrice;
 
       // 8c. 主单成交后再提交 TP/SL 条件单
-      if (stopLossPrice || takeProfitPrice) {
-        try {
-          const algoResult = await okxService.placeAlgoTpSl(
-            task.symbol,
-            task.side,
-            filledQty,
-            takeProfitPrice, // 动态止盈由本地跟踪，这里传 null
-            stopLossPrice
-          );
-          algoOrderId = algoResult.algoOrderId;
-          logTask(task.id, 'info', 'tp_sl_algo', `TP/SL algo order placed: ${algoOrderId}`);
-        } catch (algoError) {
-          // TP/SL 失败告警（主单已成交，需要人工介入）
-          logTask(task.id, 'error', 'tp_sl_failed', `TP/SL failed: ${algoError.message} - ORDER RISK UNPROTECTED`);
-        }
+      if (normalizedStopLossPrice || normalizedTakeProfitPrice) {
+        protectionResult = await ensureExchangeProtection({
+          okxService,
+          task,
+          filledQty,
+          takeProfitPrice: normalizedTakeProfitPrice,
+          stopLossPrice: normalizedStopLossPrice,
+          clientOrderId,
+          avgFillPrice,
+        });
+        algoOrderId = protectionResult.algoOrderId;
+        if (protectionResult.flattened) logTask(task.id, 'error', 'protection_flattened', '止损保护失败，已执行保护性平仓');
+        if (protectionResult.orphaned) logTask(task.id, 'error', 'orphaned', `止损保护和平仓均失败: ${protectionResult.orphanReason}`);
       }
     } else {
       // 限价单：TP/SL 附加在主单上
       if (task.side === 'buy') {
-        orderResult = await okxService.limitBuy(task.symbol, orderPrice, quantity, takeProfitPrice, stopLossPrice);
+        orderResult = await okxService.placeOrder(task.symbol, 'buy', 'limit', orderPrice, quantity, normalizedTakeProfitPrice, normalizedStopLossPrice, clientOrderId);
       } else {
-        orderResult = await okxService.limitSell(task.symbol, orderPrice, quantity, takeProfitPrice, stopLossPrice);
+        orderResult = await okxService.placeOrder(task.symbol, 'sell', 'limit', orderPrice, quantity, normalizedTakeProfitPrice, normalizedStopLossPrice, clientOrderId);
       }
     }
 
@@ -1030,20 +1019,42 @@ async function executeTask(task) {
         id, task_id, exchange, symbol, side, order_type, price, quantity, amount,
         take_profit_price, stop_loss_price, tp_sl_mode, entry_bar_low,
         initial_stop_loss, atr_value, trailing_stop_price, exchange_order_id,
-        algo_order_id, filled_qty, avg_fill_price, entry_price, status, exchange_state
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        algo_order_id, client_order_id, filled_qty, remaining_qty, avg_fill_price, entry_price,
+        protected_qty, protection_order_id, protection_status, status, exchange_state, expire_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       orderId, task.id, task.exchange, task.symbol, task.side, task.order_type,
-      orderPrice, quantity, orderPrice * quantity, takeProfitPrice, stopLossPrice, mode,
-      entryBarLow, stopLossPrice, atrValue, null, orderResult.orderId,
-      algoOrderId, filledQty, avgFillPrice, avgFillPrice, task.order_type === 'market' ? 'filled' : 'pending',
-      task.order_type === 'market' ? 'filled' : 'pending'
+      orderPrice, quantity, orderPrice * quantity, normalizedTakeProfitPrice, normalizedStopLossPrice, mode,
+      entryBarLow, normalizedStopLossPrice, atrValue, null, orderResult.orderId,
+      algoOrderId, clientOrderId, filledQty, Math.max(quantity - filledQty, 0), avgFillPrice, avgFillPrice,
+      algoOrderId ? filledQty : 0, algoOrderId, algoOrderId ? 'protected' : null,
+      protectionResult?.flattened ? 'closed' : (protectionResult?.orphaned ? 'orphaned' : (task.order_type === 'market' ? (algoOrderId ? 'protected' : 'filled') : 'pending')),
+      task.order_type === 'market' ? 'filled' : 'pending',
+      task.order_type === 'limit' ? new Date(Date.now() + Number(task.limit_order_timeout_minutes || 30) * 60 * 1000).toISOString() : null
     );
 
+    if (protectionResult?.flattened) {
+      dbModule.db.prepare(`
+        UPDATE orders SET close_reason = 'protection_failed_flattened', close_exchange_order_id = ?,
+          close_price = ?, realized_pnl = ?, fee = ?, closed_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ?
+      `).run(protectionResult.closeExchangeOrderId, protectionResult.closePrice, protectionResult.realizedPnl, protectionResult.fee || 0, orderId);
+    }
+
+    if (protectionResult?.orphaned) {
+      dbModule.db.prepare(`
+        UPDATE orders SET orphan_reason = ?, protection_status = 'failed', updated_at = datetime('now')
+        WHERE id = ?
+      `).run(protectionResult.orphanReason, orderId);
+    }
+
     logTask(task.id, 'success', 'order_placed', `Order placed: ${orderResult.orderId}, TP/SL Mode: ${mode}, ATR×${atrMultiplier}`);
+    riskEngine.incrementTaskTradeCount(task.id);
+    riskEngine.setSymbolCooldown(task, task.cooldown_minutes || 5);
+    logAudit('order_placed', { taskId: task.id, orderId, exchangeOrderId: orderResult.orderId, clientOrderId });
 
     // 10. 市价单立即同步状态
-    if (task.order_type === 'market') {
+    if (task.order_type === 'market' && !protectionResult?.flattened && !protectionResult?.orphaned && !algoOrderId) {
       dbModule.db.prepare(`
         UPDATE orders SET status = 'filled', last_synced_at = datetime('now'), updated_at = datetime('now')
         WHERE id = ?
@@ -1071,7 +1082,7 @@ async function executeTask(task) {
       });
     }
 
-    // 9. 更新任务状态
+    // 11. 更新任务状态
     dbModule.db.prepare(`
       UPDATE tasks SET
         last_run_at = datetime('now'),
@@ -1111,6 +1122,7 @@ async function executeTask(task) {
 
 // 任务调度器
 let schedulerRunning = false;
+let reconciliationTimer = null;
 
 function startTaskScheduler() {
   if (schedulerRunning) {
@@ -1121,9 +1133,36 @@ function startTaskScheduler() {
   schedulerRunning = true;
   console.log('Task scheduler started');
 
+  if (!reconciliationTimer) {
+    reconciliationTimer = setInterval(async () => {
+      try {
+        await checkPendingOrders();
+        dbModule.db.prepare(`
+          INSERT OR IGNORE INTO system_config (id) VALUES (1)
+        `).run();
+        dbModule.db.prepare(`
+          UPDATE system_config SET last_reconcile_at = datetime('now'), reconcile_failures = 0, degraded_mode = 0, degraded_reason = NULL
+          WHERE id = 1
+        `).run();
+      } catch (error) {
+        const config = riskEngine.getSystemConfig();
+        const failures = Number(config.reconcile_failures || 0) + 1;
+        dbModule.db.prepare(`
+          UPDATE system_config SET reconcile_failures = ?, degraded_mode = ?, degraded_reason = ?, updated_at = datetime('now')
+          WHERE id = 1
+        `).run(failures, failures >= 3 ? 1 : 0, error.message);
+        if (failures >= 3) {
+          await createAlert('critical', 'reconciliation', 'Reconciliation degraded', error.message, { failures });
+        }
+      }
+    }, 30000);
+  }
+
   // 每分钟执行一次所有运行中的任务
   cron.schedule('* * * * *', async () => {
     const cycleStart = Date.now();
+    dbModule.db.prepare('INSERT OR IGNORE INTO system_config (id) VALUES (1)').run();
+    dbModule.db.prepare("UPDATE system_config SET last_scheduler_at = datetime('now') WHERE id = 1").run();
     console.log(`[Scheduler] ===== 调度周期开始 ${new Date().toISOString()} =====`);
 
     // 1. 检查并执行运行中的任务信号
@@ -1152,13 +1191,15 @@ function startTaskScheduler() {
 
 // 检查持仓订单的止盈止损
 async function checkPendingOrders() {
-  // Fix #2: 只对已成交订单做止盈止损检查；pending 订单单独处理成交状态
+  // 已成交订单做本地止盈止损检查；未完成/异常订单按交易所状态对账恢复
   const filledOrders = dbModule.db.prepare(`
-    SELECT * FROM orders WHERE status = 'filled'
+    SELECT * FROM orders
+    WHERE status IN ('filled', 'protected', 'partially_filled', 'orphaned')
+       OR (status = 'pending' AND exchange_order_id IS NULL)
   `).all();
 
   const pendingOrders = dbModule.db.prepare(`
-    SELECT * FROM orders WHERE status = 'pending'
+    SELECT * FROM orders WHERE status IN ('created', 'submitted', 'pending', 'protecting', 'partially_filled', 'orphaned')
   `).all();
 
   if (filledOrders.length === 0 && pendingOrders.length === 0) return;
@@ -1167,7 +1208,10 @@ async function checkPendingOrders() {
 
   // 获取 API Key 用于平仓操作
   const apiKey = getActiveApiKey();
-  const okxService = apiKey ? new OKXService(apiKey) : null;
+  const okxService = apiKey ? getOkxService(apiKey) : null;
+  if (okxService) {
+    await syncBalancesToPositions(okxService);
+  }
 
   // 处理 pending 订单：查询交易所确认是否已成交
   for (const order of pendingOrders) {
@@ -1176,12 +1220,88 @@ async function checkPendingOrders() {
       const task = dbModule.db.prepare('SELECT * FROM tasks WHERE id = ?').get(order.task_id);
       if (!task) continue;
 
-      const orderInfo = await okxService.getOrder(order.symbol, order.exchange_order_id);
-      if (orderInfo && orderInfo.status === 'filled') {
+      if (order.expire_at && new Date(order.expire_at).getTime() <= Date.now()) {
+        dbModule.db.prepare("UPDATE orders SET status = 'canceling', updated_at = datetime('now') WHERE id = ?").run(order.id);
+        await okxService.cancelOrder(order.symbol, order.exchange_order_id);
         dbModule.db.prepare(`
-          UPDATE orders SET status = 'filled', updated_at = datetime('now') WHERE id = ?
+          UPDATE orders SET status = 'canceled', close_reason = 'limit_timeout', updated_at = datetime('now'), last_reconciled_at = datetime('now')
+          WHERE id = ?
         `).run(order.id);
+        logTask(order.task_id, 'warn', 'limit_timeout_cancel', `限价单 ${order.exchange_order_id} 超时已撤销`);
+        await createAlert('warning', 'taskRunner', 'Limit order canceled after timeout', `Order ${order.exchange_order_id}`, { orderId: order.id });
+        continue;
+      }
+
+      const orderInfo = order.client_order_id
+        ? await okxService.getOrderByClientOrderId(order.symbol, order.client_order_id)
+        : await okxService.getOrder(order.symbol, order.exchange_order_id);
+      if (orderInfo && orderInfo.status === 'filled') {
+        const filledQty = Number(orderInfo.filledQty || order.quantity);
+        const avgFillPrice = Number(orderInfo.avgPrice || order.price);
+        dbModule.db.prepare(`
+          UPDATE orders SET status = 'filled', filled_qty = ?, remaining_qty = ?, avg_fill_price = ?,
+            fee = ?, exchange_state = ?, last_reconciled_at = datetime('now'), updated_at = datetime('now')
+          WHERE id = ?
+        `).run(filledQty, 0, avgFillPrice, Number(orderInfo.fee || 0), orderInfo.status, order.id);
+        if ((order.stop_loss_price || order.take_profit_price) && Number(order.protected_qty || 0) < filledQty) {
+          const protectionResult = await ensureExchangeProtection({
+            okxService,
+            task,
+            filledQty,
+            takeProfitPrice: order.take_profit_price,
+            stopLossPrice: order.stop_loss_price,
+            clientOrderId: order.client_order_id,
+            avgFillPrice,
+            orderId: order.id,
+          });
+          if (protectionResult.flattened) {
+            dbModule.db.prepare(`
+              UPDATE orders SET status = 'closed', close_reason = 'protection_failed_flattened',
+                close_exchange_order_id = ?, close_price = ?, realized_pnl = ?, fee = COALESCE(fee, 0) + ?,
+                closed_at = datetime('now'), updated_at = datetime('now')
+              WHERE id = ?
+            `).run(protectionResult.closeExchangeOrderId, protectionResult.closePrice, protectionResult.realizedPnl, protectionResult.fee || 0, order.id);
+          } else if (protectionResult.orphaned) {
+            dbModule.db.prepare(`
+              UPDATE orders SET status = 'orphaned', orphan_reason = ?, protection_status = 'failed', updated_at = datetime('now')
+              WHERE id = ?
+            `).run(protectionResult.orphanReason, order.id);
+          }
+        }
         logTask(order.task_id, 'info', 'order_filled', `挂单 ${order.exchange_order_id} 已成交`);
+      } else if (orderInfo && orderInfo.status === 'partially_filled') {
+        const filledQty = Number(orderInfo.filledQty || 0);
+        const avgFillPrice = Number(orderInfo.avgPrice || order.price);
+        dbModule.db.prepare(`
+          UPDATE orders SET status = 'partially_filled', filled_qty = ?, remaining_qty = ?, avg_fill_price = ?,
+            fee = ?, exchange_state = ?, last_reconciled_at = datetime('now'), updated_at = datetime('now')
+          WHERE id = ?
+        `).run(filledQty, Number(orderInfo.remainingQty || 0), avgFillPrice, Number(orderInfo.fee || 0), orderInfo.status, order.id);
+        if ((order.stop_loss_price || order.take_profit_price) && Number(order.protected_qty || 0) < filledQty) {
+          const protectionResult = await ensureExchangeProtection({
+            okxService,
+            task,
+            filledQty,
+            takeProfitPrice: order.take_profit_price,
+            stopLossPrice: order.stop_loss_price,
+            clientOrderId: order.client_order_id,
+            avgFillPrice,
+            orderId: order.id,
+          });
+          if (protectionResult.flattened) {
+            dbModule.db.prepare(`
+              UPDATE orders SET status = 'closed', close_reason = 'protection_failed_flattened',
+                close_exchange_order_id = ?, close_price = ?, realized_pnl = ?, fee = COALESCE(fee, 0) + ?,
+                closed_at = datetime('now'), updated_at = datetime('now')
+              WHERE id = ?
+            `).run(protectionResult.closeExchangeOrderId, protectionResult.closePrice, protectionResult.realizedPnl, protectionResult.fee || 0, order.id);
+          } else if (protectionResult.orphaned) {
+            dbModule.db.prepare(`
+              UPDATE orders SET status = 'orphaned', orphan_reason = ?, protection_status = 'failed', updated_at = datetime('now')
+              WHERE id = ?
+            `).run(protectionResult.orphanReason, order.id);
+          }
+        }
       } else if (orderInfo && (orderInfo.status === 'canceled' || orderInfo.status === 'expired')) {
         dbModule.db.prepare(`
           UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?
@@ -1221,28 +1341,42 @@ async function checkPendingOrders() {
       let closeReason = null;
 
       // 检查止损
-      if (order.initial_stop_loss && currentPrice <= order.initial_stop_loss) {
+      if (order.initial_stop_loss && order.side === 'buy' && currentPrice <= order.initial_stop_loss) {
+        closeReason = 'stop_loss';
+      }
+      else if (order.initial_stop_loss && order.side === 'sell' && currentPrice >= order.initial_stop_loss) {
         closeReason = 'stop_loss';
       }
       // 检查动态止盈
-      else if (order.trailing_stop_price && currentPrice <= order.trailing_stop_price) {
+      else if (order.trailing_stop_price && order.side === 'buy' && currentPrice <= order.trailing_stop_price) {
+        closeReason = 'trailing_profit';
+      }
+      else if (order.trailing_stop_price && order.side === 'sell' && currentPrice >= order.trailing_stop_price) {
         closeReason = 'trailing_profit';
       }
       // 更新动态止盈线
       else if (atrValue && order.entry_bar_low) {
         const atrMultiplier = mode === 'mode_a' ? 2 : 3;
         // Fix #5: 先取当前最高价再计算止盈线
-        const highestPrice = Math.max(order.highest_price || 0, currentPrice);
-        const newTrailingStop = highestPrice - atrValue * atrMultiplier;
+        const existingExtreme = order.highest_price || currentPrice;
+        const extremePrice = order.side === 'buy'
+          ? Math.max(existingExtreme, currentPrice)
+          : Math.min(existingExtreme, currentPrice);
+        const newTrailingStop = order.side === 'buy'
+          ? extremePrice - atrValue * atrMultiplier
+          : extremePrice + atrValue * atrMultiplier;
 
         // 只更新更高的止盈线（向有利方向移动）
-        if (!order.trailing_stop_price || newTrailingStop > order.trailing_stop_price) {
+        const shouldUpdate = order.side === 'buy'
+          ? (!order.trailing_stop_price || newTrailingStop > order.trailing_stop_price)
+          : (!order.trailing_stop_price || newTrailingStop < order.trailing_stop_price);
+        if (shouldUpdate) {
           dbModule.db.prepare(`
             UPDATE orders SET trailing_stop_price = ?, highest_price = ?
             WHERE id = ?
-          `).run(newTrailingStop, highestPrice, order.id);
+          `).run(newTrailingStop, extremePrice, order.id);
 
-          console.log(`[CheckOrders] Order ${order.id} 止盈线更新: ${order.trailing_stop_price?.toFixed(2) || '无'} → ${newTrailingStop.toFixed(2)} (最高价: ${highestPrice.toFixed(2)}, ATR×${atrMultiplier})`);
+          console.log(`[CheckOrders] Order ${order.id} 止盈线更新: ${order.trailing_stop_price?.toFixed(2) || '无'} → ${newTrailingStop.toFixed(2)} (极值: ${extremePrice.toFixed(2)}, ATR×${atrMultiplier})`);
         }
       }
 
@@ -1250,32 +1384,25 @@ async function checkPendingOrders() {
       if (closeReason) {
         console.log(`[CheckOrders] Order ${order.id} triggered ${closeReason}, closing at ${currentPrice}`);
 
-        // Fix #1: 调用交易所执行真实平仓
-        let closeSuccess = true;
-        if (okxService) {
-          try {
-            if (order.side === 'buy') {
-              await okxService.marketSell(order.symbol, order.quantity);
-            } else {
-              await okxService.marketBuy(order.symbol, order.quantity);
-            }
-            logTask(order.task_id, 'info', 'exchange_close', `交易所平仓成功: ${order.side === 'buy' ? '卖出' : '买入'} ${order.quantity}`);
-          } catch (closeError) {
-            closeSuccess = false;
-            console.error(`[CheckOrders] Exchange close failed for order ${order.id}:`, closeError.message);
-            logTask(order.task_id, 'error', 'exchange_close_fail', `交易所平仓失败: ${closeError.message}`);
-          }
-        } else {
-          closeSuccess = false;
-          logTask(order.task_id, 'error', 'no_api_key', '无可用 API Key，无法执行交易所平仓');
-        }
-
-        // 仅在交易所平仓成功后才更新本地状态
-        if (closeSuccess) {
+        try {
+          const closeResult = await closeOrderOnExchange({ okxService, order, currentPrice, closeReason });
+          logAudit('auto_close_order', {
+            orderId: order.id,
+            taskId: order.task_id,
+            closeReason,
+            closePrice: closeResult.closePrice,
+            closeExchangeOrderId: closeResult.closeExchangeOrderId,
+            realizedPnl: closeResult.realizedPnl,
+            fee: closeResult.fee,
+          });
+        } catch (closeError) {
+          console.error(`[CheckOrders] Exchange close failed for order ${order.id}:`, closeError.message);
           dbModule.db.prepare(`
-            UPDATE orders SET status = ?, close_reason = ?, updated_at = datetime('now')
+            UPDATE orders SET status = 'orphaned', orphan_reason = ?, updated_at = datetime('now')
             WHERE id = ?
-          `).run('closed', closeReason, order.id);
+          `).run(`auto_close_failed: ${closeError.message}`, order.id);
+          logTask(order.task_id, 'error', 'exchange_close_fail', `交易所平仓失败: ${closeError.message}`);
+          await createAlert('critical', 'taskRunner', 'Auto close failed', closeError.message, { orderId: order.id, taskId: order.task_id });
         }
 
         // 记录日志
@@ -1305,6 +1432,10 @@ async function checkPendingOrders() {
 
 function stopTaskScheduler() {
   schedulerRunning = false;
+  if (reconciliationTimer) {
+    clearInterval(reconciliationTimer);
+    reconciliationTimer = null;
+  }
   console.log('Task scheduler stopped');
 }
 

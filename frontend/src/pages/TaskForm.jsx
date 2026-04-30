@@ -44,7 +44,14 @@ const defaultForm = {
   risk_config: {
     max_task_position_usdt: '',
     max_task_position_qty: '',
+    max_single_order_usdt: '',
+    max_symbol_exposure_usdt: '',
   },
+  live_confirmed: false,
+  max_daily_trades: '',
+  limit_order_timeout_minutes: 30,
+  cooldown_minutes: 5,
+  max_slippage_bps: 100,
 };
 
 const parseNumber = (value) => {
@@ -94,7 +101,14 @@ const parseTaskPayload = (task) => {
     risk_config: {
       max_task_position_usdt: riskConfig.max_task_position_usdt ?? '',
       max_task_position_qty: riskConfig.max_task_position_qty ?? '',
+      max_single_order_usdt: riskConfig.max_single_order_usdt ?? '',
+      max_symbol_exposure_usdt: riskConfig.max_symbol_exposure_usdt ?? '',
     },
+    live_confirmed: Boolean(task.live_confirmed),
+    max_daily_trades: task.max_daily_trades ?? '',
+    limit_order_timeout_minutes: task.limit_order_timeout_minutes ?? 30,
+    cooldown_minutes: task.cooldown_minutes ?? 5,
+    max_slippage_bps: task.max_slippage_bps ?? 100,
     take_profit_enabled: Boolean(task.take_profit_enabled),
     stop_loss_enabled: Boolean(task.stop_loss_enabled),
     price_value: task.price_value ?? '',
@@ -268,6 +282,10 @@ function TaskForm() {
     if (parseNumber(formData.risk_config.max_task_position_qty) != null && !(parseNumber(formData.risk_config.max_task_position_qty) > 0)) {
       errors.push('任务数量上限必须大于 0');
     }
+    if (parseNumber(formData.max_daily_trades) != null && parseNumber(formData.max_daily_trades) < 0) errors.push('单任务日交易次数不能小于 0');
+    if (!(parseNumber(formData.limit_order_timeout_minutes) > 0)) errors.push('限价单超时时间必须大于 0');
+    if (!(parseNumber(formData.cooldown_minutes) >= 0)) errors.push('冷却时间不能小于 0');
+    if (!(parseNumber(formData.max_slippage_bps) >= 0)) errors.push('最大滑点不能小于 0');
 
     return errors;
   };
@@ -295,10 +313,17 @@ function TaskForm() {
         risk_config: {
           max_task_position_usdt: parseNumber(formData.risk_config.max_task_position_usdt),
           max_task_position_qty: parseNumber(formData.risk_config.max_task_position_qty),
+          max_single_order_usdt: parseNumber(formData.risk_config.max_single_order_usdt),
+          max_symbol_exposure_usdt: parseNumber(formData.risk_config.max_symbol_exposure_usdt),
         },
+        live_confirmed: Boolean(formData.live_confirmed),
+        max_daily_trades: parseNumber(formData.max_daily_trades) || 0,
+        limit_order_timeout_minutes: parseNumber(formData.limit_order_timeout_minutes) || 30,
+        cooldown_minutes: parseNumber(formData.cooldown_minutes) || 0,
+        max_slippage_bps: parseNumber(formData.max_slippage_bps) || 0,
       };
 
-      if (!payload.risk_config.max_task_position_usdt && !payload.risk_config.max_task_position_qty) {
+      if (!payload.risk_config.max_task_position_usdt && !payload.risk_config.max_task_position_qty && !payload.risk_config.max_single_order_usdt && !payload.risk_config.max_symbol_exposure_usdt) {
         payload.risk_config = null;
       }
 
@@ -554,6 +579,17 @@ function TaskForm() {
           <h3 className="mb-4">任务风控</h3>
           <div className="grid-2 responsive-grid">
             <div className="form-group">
+              <label className="form-label">单笔最大下单金额 (USDT)</label>
+              <input
+                className="input"
+                type="number"
+                step="0.01"
+                value={formData.risk_config.max_single_order_usdt}
+                onChange={(event) => handleRiskChange('max_single_order_usdt', event.target.value)}
+                placeholder="例如 200"
+              />
+            </div>
+            <div className="form-group">
               <label className="form-label">单任务最大持仓 (USDT)</label>
               <input
                 className="input"
@@ -576,6 +612,44 @@ function TaskForm() {
                 placeholder="可选"
               />
               <div className="form-help">预留给任务层数量控制；后端当前核心风控以 USDT 仓位上限为主。</div>
+            </div>
+            <div className="form-group">
+              <label className="form-label">单交易对最大敞口 (USDT)</label>
+              <input
+                className="input"
+                type="number"
+                step="0.01"
+                value={formData.risk_config.max_symbol_exposure_usdt}
+                onChange={(event) => handleRiskChange('max_symbol_exposure_usdt', event.target.value)}
+                placeholder="例如 1000"
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">单任务每日最大交易次数</label>
+              <input className="input" type="number" min="0" value={formData.max_daily_trades} onChange={(event) => handleChange('max_daily_trades', event.target.value)} placeholder="0 表示不限制" />
+            </div>
+            <div className="form-group">
+              <label className="form-label">限价单超时 (分钟)</label>
+              <input className="input" type="number" min="1" value={formData.limit_order_timeout_minutes} onChange={(event) => handleChange('limit_order_timeout_minutes', event.target.value)} />
+            </div>
+            <div className="form-group">
+              <label className="form-label">交易对冷却 (分钟)</label>
+              <input className="input" type="number" min="0" value={formData.cooldown_minutes} onChange={(event) => handleChange('cooldown_minutes', event.target.value)} />
+            </div>
+            <div className="form-group">
+              <label className="form-label">最大允许滑点 (bps)</label>
+              <input className="input" type="number" min="0" value={formData.max_slippage_bps} onChange={(event) => handleChange('max_slippage_bps', event.target.value)} />
+            </div>
+            <div className="form-group">
+              <label className="form-label live-confirmation">
+                <input
+                  type="checkbox"
+                  checked={formData.live_confirmed}
+                  onChange={(event) => handleChange('live_confirmed', event.target.checked)}
+                />
+                我确认该任务允许进入真实资金交易
+              </label>
+              <div className="form-help">未勾选时后端会拒绝启动任务，这是实盘无人值守的最后一道人为确认。</div>
             </div>
           </div>
         </div>

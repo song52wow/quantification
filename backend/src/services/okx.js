@@ -1,5 +1,6 @@
 const axios = require('axios');
 const CryptoJS = require('crypto-js');
+const { recordOkxSuccess, recordOkxFailure } = require('./systemState');
 
 class OKXService {
   constructor(config) {
@@ -9,6 +10,8 @@ class OKXService {
     this.baseURL = 'https://www.okx.com';
     // simulated=true 表示 OKX 模拟盘，需要发送 x-simulated-trading: 1 header
     this.simulated = config.simulated || false;
+    this.offlineSimulated = config.offlineSimulated || false;
+    this.instrumentCache = new Map();
   }
 
   // 生成签名
@@ -41,42 +44,127 @@ class OKXService {
   }
 
   // 发送请求
-  async _request(method, requestPath, body = null) {
+  async _request(method, requestPath, body = null, options = {}) {
+    if (this.simulated && this.offlineSimulated) {
+      const simulated = this._simulateRequest(method, requestPath, body);
+      recordOkxSuccess();
+      return simulated;
+    }
+
     const bodyStr = body ? JSON.stringify(body) : '';
     const headers = this._getHeaders(method, requestPath, bodyStr);
     const url = this.baseURL + requestPath;
+    const maxRetries = options.maxRetries ?? 2;
 
-    try {
-      const response = await axios({
-        method,
-        url,
-        headers,
-        data: bodyStr || undefined,
-        timeout: 10000,
-      });
-      return response.data;
-    } catch (error) {
-      const okxErr = error.response?.data;
-      if (okxErr) {
-        console.error('OKX API Error:', JSON.stringify(okxErr));
-        const errMsg = okxErr.msg || okxErr.error_message || error.message;
-        const errCode = okxErr.code || '';
-        throw new Error(`OKX ${errCode}: ${errMsg}`);
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const response = await axios({
+          method,
+          url,
+          headers,
+          data: bodyStr || undefined,
+          timeout: 10000,
+        });
+        recordOkxSuccess();
+        return response.data;
+      } catch (error) {
+        const status = error.response?.status;
+        const retryable = !error.response || status === 429 || status >= 500;
+        if (retryable && method === 'POST' && requestPath === '/api/v5/trade/order' && body?.clOrdId && body?.instId) {
+          try {
+            const existing = await this.getOrderByClientOrderId(body.instId, body.clOrdId);
+            if (existing?.orderId) {
+              recordOkxSuccess();
+              return {
+                code: '0',
+                msg: '',
+                data: [{
+                  ordId: existing.orderId,
+                  ordIdStr: existing.orderId,
+                  clOrdId: existing.clientOrderId,
+                  sCode: '0',
+                  sMsg: 'recovered_by_client_order_id',
+                }],
+              };
+            }
+          } catch (lookupError) {
+            console.warn('OKX idempotency lookup failed:', lookupError.message);
+          }
+        }
+        if (retryable && attempt < maxRetries) {
+          await new Promise(resolve => setTimeout(resolve, Math.pow(2, attempt) * 1000));
+          continue;
+        }
+        const okxErr = error.response?.data;
+        if (okxErr) {
+          console.error('OKX API Error:', JSON.stringify(okxErr));
+          const errMsg = okxErr.msg || okxErr.error_message || error.message;
+          const errCode = okxErr.code || '';
+          const err = new Error(`OKX ${errCode}: ${errMsg}`);
+          err.retryable = retryable;
+          err.status = status;
+          recordOkxFailure(err);
+          throw err;
+        }
+        console.error('OKX API Error:', error.message);
+        error.retryable = retryable;
+        recordOkxFailure(error);
+        throw error;
       }
-      console.error('OKX API Error:', error.message);
-      throw error;
     }
   }
 
   // 模拟请求（测试环境）
   _simulateRequest(method, requestPath, body) {
     console.log(`[Simulated] ${method} ${requestPath}`, body);
+    if (requestPath.startsWith('/api/v5/account/balance')) {
+      return {
+        code: '0',
+        msg: '',
+        data: [{
+          details: [
+            { ccy: 'USDT', availBal: '100000', frozenBal: '0', totalBal: '100000' },
+            { ccy: 'BTC', availBal: '0', frozenBal: '0', totalBal: '0' },
+            { ccy: 'ETH', availBal: '0', frozenBal: '0', totalBal: '0' },
+          ],
+        }],
+      };
+    }
+    if (requestPath.startsWith('/api/v5/public/instruments')) {
+      return {
+        code: '0',
+        msg: '',
+        data: [{ instId: body?.instId || 'BTC-USDT', tickSz: '0.01', lotSz: '0.000000000001', minSz: '0.000000000001', minNotional: '5' }],
+      };
+    }
+    if (requestPath.startsWith('/api/v5/trade/order?')) {
+      return {
+        code: '0',
+        msg: '',
+        data: [{
+          ordId: requestPath.match(/ordId=([^&]+)/)?.[1] || 'sim_order',
+          clOrdId: requestPath.match(/clOrdId=([^&]+)/)?.[1] || '',
+          state: 'filled',
+          accFillSz: '0.001',
+          avgPx: '69000',
+          fee: '0',
+        }],
+      };
+    }
+    if (requestPath.startsWith('/api/v5/trade/orders-pending')) {
+      return { code: '0', msg: '', data: [] };
+    }
+    if (requestPath.startsWith('/api/v5/trade/cancel')) {
+      const items = Array.isArray(body) ? body : [body || {}];
+      return { code: '0', msg: '', data: items.map(item => ({ ...item, sCode: '0', sMsg: 'success' })) };
+    }
     return {
       code: '0',
       msg: '',
       data: [{
         ordId: 'sim_' + Date.now(),
         ordIdStr: 'sim_' + Date.now(),
+        clOrdId: body?.clOrdId,
         sCode: '0',
         sMsg: 'success',
       }]
@@ -160,7 +248,7 @@ class OKXService {
   }
 
   // 下单（不带 TP/SL，用于主单）
-  async placeOrderOnly(symbol, side, orderType, price, quantity) {
+  async placeOrderOnly(symbol, side, orderType, price, quantity, clientOrderId = null) {
     const requestPath = '/api/v5/trade/order';
     const orderBody = {
       instId: symbol,
@@ -169,6 +257,7 @@ class OKXService {
       ordType: orderType,
       sz: quantity.toString(),
     };
+    if (clientOrderId) orderBody.clOrdId = clientOrderId;
 
     if (orderType === 'limit') {
       orderBody.px = price.toString();
@@ -188,7 +277,7 @@ class OKXService {
   }
 
   // 提交交易所端条件单（TP/SL 止盈止损）
-  async placeAlgoTpSl(instId, side, sz, tpTriggerPx, slTriggerPx, tpOrdPx = '-1', slOrdPx = '-1') {
+  async placeAlgoTpSl(instId, side, sz, tpTriggerPx, slTriggerPx, tpOrdPx = '-1', slOrdPx = '-1', clientOrderId = null) {
     const requestPath = '/api/v5/trade/order-algo';
 
     const algoOrders = [];
@@ -214,6 +303,9 @@ class OKXService {
         slOrdPx,
       });
     }
+    if (clientOrderId && algoOrders[0]) {
+      algoOrders[0].algoClOrdId = `${clientOrderId}-protect`.slice(0, 32);
+    }
 
     if (algoOrders.length === 0) return { algoOrderId: null };
 
@@ -230,7 +322,7 @@ class OKXService {
   }
 
   // 现货下单
-  async placeOrder(symbol, side, orderType, price, quantity, takeProfitPrice = null, stopLossPrice = null) {
+  async placeOrder(symbol, side, orderType, price, quantity, takeProfitPrice = null, stopLossPrice = null, clientOrderId = null) {
     const requestPath = '/api/v5/trade/order';
 
     // 构建止盈止损参数
@@ -241,6 +333,7 @@ class OKXService {
       ordType: orderType,
       sz: quantity.toString(),
     };
+    if (clientOrderId) orderBody.clOrdId = clientOrderId;
 
     if (orderType === 'limit') {
       orderBody.px = price.toString();
@@ -296,12 +389,33 @@ class OKXService {
       const order = result.data[0];
       return {
         orderId: order.ordId,
+        clientOrderId: order.clOrdId,
         status: order.state,
         filledQty: order.accFillSz,
+        remainingQty: Number(order.sz || 0) - Number(order.accFillSz || 0),
         avgPrice: order.avgPx,
+        fee: order.fee,
       };
     }
     throw new Error(result.msg || '查询订单失败');
+  }
+
+  async getOrderByClientOrderId(symbol, clientOrderId) {
+    const requestPath = `/api/v5/trade/order?instId=${symbol}&clOrdId=${clientOrderId}`;
+    const result = await this._request('GET', requestPath);
+    if (result.code === '0' && result.data.length > 0) {
+      const order = result.data[0];
+      return {
+        orderId: order.ordId,
+        clientOrderId: order.clOrdId,
+        status: order.state,
+        filledQty: order.accFillSz,
+        remainingQty: Number(order.sz || 0) - Number(order.accFillSz || 0),
+        avgPrice: order.avgPx,
+        fee: order.fee,
+      };
+    }
+    return null;
   }
 
   // 撤销订单
@@ -320,13 +434,38 @@ class OKXService {
 
   // 获取交易对信息
   async getInstrument(symbol) {
+    if (this.instrumentCache.has(symbol)) return this.instrumentCache.get(symbol);
     const requestPath = `/api/v5/public/instruments?instId=${symbol}&instType=SPOT`;
     const result = await this._request('GET', requestPath);
 
     if (result.code === '0' && result.data.length > 0) {
+      this.instrumentCache.set(symbol, result.data[0]);
       return result.data[0];
     }
     throw new Error(result.msg || '获取交易对信息失败');
+  }
+
+  _floorToStep(value, step) {
+    const n = Number(value);
+    const s = Number(step);
+    if (!Number.isFinite(n) || !Number.isFinite(s) || s <= 0) return n;
+    const precision = (String(step).split('.')[1] || '').length;
+    return Number((Math.floor((n + s * 1e-9) / s) * s).toFixed(precision));
+  }
+
+  async normalizePrice(symbol, price) {
+    if (price === null || price === undefined) return price;
+    const instrument = await this.getInstrument(symbol);
+    return this._floorToStep(price, instrument.tickSz || '0.00000001');
+  }
+
+  async normalizeSize(symbol, size) {
+    const instrument = await this.getInstrument(symbol);
+    const normalized = this._floorToStep(size, instrument.lotSz || '0.00000001');
+    if (Number(instrument.minSz || 0) > 0 && normalized < Number(instrument.minSz)) {
+      throw new Error(`Order size below OKX minSz: ${normalized} < ${instrument.minSz}`);
+    }
+    return normalized;
   }
 
   // 测试连接

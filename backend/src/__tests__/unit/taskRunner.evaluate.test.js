@@ -121,12 +121,11 @@ describe('evaluateCondition', () => {
       expect(r.result).toBe(true); // 10 - 8 = 2 > 0
     });
 
-    test('MACD with missing data returns valid:true with result:false (NaN comparisons)', () => {
+    test('MACD with missing data returns invalid', () => {
       const cond = { indicator: 'MACD', operator: '>', value: 0, params: {} };
       const r = evaluateCondition(cond, [{}], 69000);
-      // NaN passes null/undefined check, but NaN > 0 is false
-      expect(r.valid).toBe(true);
-      expect(r.result).toBe(false);
+      expect(r.valid).toBe(false);
+      expect(r.reason).toMatch(/MACD data not available/);
     });
   });
 

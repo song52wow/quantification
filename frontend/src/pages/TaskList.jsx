@@ -12,7 +12,7 @@ const TASK_STATUS_LABELS = {
 };
 
 const ACTION_COPY = {
-  start: { title: '确认启动任务', detail: '启动后将进入真实交易流程。请确认 API Key、止盈止损和风控参数已经核对完毕。', confirmLabel: '确认启动' },
+  start: { title: '确认启动任务', detail: '启动后将进入真实资金交易流程。请逐项核对交易对、方向、单笔金额、任务风控和全局风控。', confirmLabel: '确认启动' },
   pause: { title: '确认暂停任务', detail: '暂停后不会再继续开新仓，但已有订单和持仓仍需继续监控。', confirmLabel: '确认暂停' },
   stop: { title: '确认停止任务', detail: '停止会让任务退出执行状态。该操作不会自动清理关联订单与日志。', confirmLabel: '确认停止' },
   delete: { title: '确认删除任务', detail: '后端当前仍不会清理关联订单和日志。删除前请确认你接受保留孤儿数据的风险。', confirmLabel: '仍然删除' },
@@ -44,6 +44,7 @@ function TaskList() {
   const [feedback, setFeedback] = useState(null);
   const [actionLoading, setActionLoading] = useState({});
   const [confirmState, setConfirmState] = useState(null);
+  const [emergencyPassword, setEmergencyPassword] = useState('');
 
   const activePositions = useMemo(() => positions.filter((position) => Number(position.quantity) > 0), [positions]);
 
@@ -148,7 +149,8 @@ function TaskList() {
 
     if (type === 'emergencyResume') {
       await withActionLoading('emergency-resume', async () => {
-        await riskApi.emergencyResume();
+        await riskApi.emergencyResume({ password: emergencyPassword });
+        setEmergencyPassword('');
         showFeedback('success', '已解除紧急停止，可手动恢复需要继续运行的任务');
         await fetchAll({ silent: true });
       });
@@ -230,7 +232,7 @@ function TaskList() {
       <div className="header">
         <div>
           <h2>任务列表</h2>
-          <p className="section-subtitle">前端已对接后端的新认证、风控、持仓和 PnL 能力。</p>
+          <p className="section-subtitle">管理自动交易任务、全局风控、持仓与已实现盈亏。</p>
         </div>
         <div className="action-group">
           <button className="btn btn-outline" onClick={() => fetchAll({ silent: true })} disabled={refreshing}>
@@ -403,15 +405,36 @@ function TaskList() {
             {confirmState.task && (
               <div className="dialog-highlight">
                 <strong>{confirmState.task.name}</strong>
-                <span>{confirmState.task.symbol} · {TASK_STATUS_LABELS[confirmState.task.status] || confirmState.task.status}</span>
+                <span>{confirmState.task.symbol} · {confirmState.task.side === 'buy' ? '买入' : '卖出'} · {TASK_STATUS_LABELS[confirmState.task.status] || confirmState.task.status}</span>
+                {confirmState.type === 'start' && (
+                  <>
+                    <span>实盘确认：{confirmState.task.live_confirmed ? '已确认' : '未确认，后端将拒绝启动'}</span>
+                    <span>下单金额：{confirmState.task.amount ? `${formatNumber(confirmState.task.amount)} USDT` : `数量 ${formatNumber(confirmState.task.quantity, 6)}`}</span>
+                    <span>任务上限：{confirmState.task.risk_config?.max_task_position_usdt ? `${formatNumber(confirmState.task.risk_config.max_task_position_usdt)} USDT` : '未配置'}</span>
+                    <span>全局上限：{riskStatus?.max_global_exposure_usdt ? `${formatNumber(riskStatus.max_global_exposure_usdt)} USDT` : '未配置'}</span>
+                  </>
+                )}
+              </div>
+            )}
+            {confirmState.type === 'emergencyResume' && (
+              <div className="form-group mt-4">
+                <label className="form-label">紧急恢复密码</label>
+                <input
+                  className="input"
+                  type="password"
+                  value={emergencyPassword}
+                  onChange={(event) => setEmergencyPassword(event.target.value)}
+                  placeholder="输入 EMERGENCY_PASSWORD 或登录密码"
+                />
               </div>
             )}
             <div className="dialog-actions">
-              <button type="button" className="btn btn-outline" onClick={() => setConfirmState(null)}>取消</button>
+              <button type="button" className="btn btn-outline" onClick={() => { setConfirmState(null); setEmergencyPassword(''); }}>取消</button>
               <button
                 type="button"
                 className={confirmState.type === 'delete' || confirmState.type === 'emergencyStop' ? 'btn btn-danger' : 'btn btn-primary'}
                 onClick={() => executeConfirmedAction().catch(handleActionError)}
+                disabled={confirmState.type === 'emergencyResume' && !emergencyPassword}
               >
                 {ACTION_COPY[confirmState.type].confirmLabel}
               </button>

@@ -2,19 +2,29 @@ const CryptoJS = require('crypto-js');
 
 // 简单的 JWT-like token 验证（HS256）
 // token 格式: base64(header).base64(payload).base64(signature)
+const MAX_TOKEN_TTL_SECONDS = 24 * 60 * 60;
 
 function getJwtSecret() {
   const secret = process.env.JWT_SECRET;
   if (!secret) {
+    if (process.env.NODE_ENV !== 'production') return 'dev-jwt-secret';
     throw new Error('JWT_SECRET environment variable is required but not set');
   }
   return secret;
 }
 
 function createToken(payload, secret = getJwtSecret()) {
+  const now = Math.floor(Date.now() / 1000);
+  const requestedIat = Number(payload.iat || now);
+  const requestedExp = Number(payload.exp || now + MAX_TOKEN_TTL_SECONDS);
+  const normalizedPayload = {
+    ...payload,
+    iat: requestedIat,
+    exp: Math.min(requestedExp, now + MAX_TOKEN_TTL_SECONDS),
+  };
   const header = { alg: 'HS256', typ: 'JWT' };
   const headerEncoded = CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(JSON.stringify(header)));
-  const payloadEncoded = CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(JSON.stringify(payload)));
+  const payloadEncoded = CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(JSON.stringify(normalizedPayload)));
 
   const signature = CryptoJS.HmacSHA256(`${headerEncoded}.${payloadEncoded}`, secret);
   const signatureEncoded = CryptoJS.enc.Base64.stringify(signature);
@@ -39,6 +49,9 @@ function verifyToken(token, secret = getJwtSecret()) {
 
     // 检查过期
     if (payload.exp && payload.exp < Date.now() / 1000) {
+      return null;
+    }
+    if (!payload.exp || payload.exp - (payload.iat || 0) > MAX_TOKEN_TTL_SECONDS) {
       return null;
     }
 
@@ -92,4 +105,5 @@ module.exports = {
   verifyToken,
   authRequired,
   requireRole,
+  MAX_TOKEN_TTL_SECONDS,
 };

@@ -174,6 +174,15 @@ function TaskDetail() {
         showFeedback('success', `已发起手动平仓，已实现盈亏 ${formatNumber(pnl)} USDT`);
         await fetchData({ silent: true });
       });
+      return;
+    }
+
+    if (current.type === 'cancel-order') {
+      await withActionLoading(`cancel-${current.order.id}`, async () => {
+        await orderApi.cancel(current.order.id);
+        showFeedback('success', '已撤销挂单');
+        await fetchData({ silent: true });
+      });
     }
   };
 
@@ -411,7 +420,15 @@ function TaskDetail() {
                   <td>{getCloseReason(order.close_reason)}</td>
                   <td>{formatDateTime(order.last_synced_at)}</td>
                   <td>
-                    {order.status === 'filled' ? (
+                    {['pending', 'partially_filled'].includes(order.status) ? (
+                      <button
+                        className="btn btn-outline btn-sm"
+                        onClick={() => requestAction('cancel-order', { order })}
+                        disabled={actionLoading[`cancel-${order.id}`]}
+                      >
+                        {actionLoading[`cancel-${order.id}`] ? '撤销中...' : '撤单'}
+                      </button>
+                    ) : ['filled', 'protected'].includes(order.status) ? (
                       <button
                         className="btn btn-danger btn-sm"
                         onClick={() => requestAction('close-order', { order })}
@@ -464,10 +481,12 @@ function TaskDetail() {
         <div className="dialog-backdrop" role="presentation">
           <div className="dialog-card" role="dialog" aria-modal="true">
             <h3>
-              {confirmState.type === 'close-order' ? '确认手动平仓' : confirmState.type === 'pause' ? '确认暂停任务' : confirmState.type === 'stop' ? '确认停止任务' : '确认启动任务'}
+              {confirmState.type === 'cancel-order' ? '确认撤销挂单' : confirmState.type === 'close-order' ? '确认手动平仓' : confirmState.type === 'pause' ? '确认暂停任务' : confirmState.type === 'stop' ? '确认停止任务' : '确认启动任务'}
             </h3>
             <p>
-              {confirmState.type === 'close-order'
+              {confirmState.type === 'cancel-order'
+                ? '系统将调用 OKX 撤销未成交或部分成交挂单。已成交部分不会自动平仓。'
+                : confirmState.type === 'close-order'
                 ? '系统将调用后端的 /orders/:id/close 执行市价平仓，并写入 realized_pnl、close_price、closed_at、close_reason。'
                 : confirmState.type === 'pause'
                   ? '暂停后不会继续开新仓，但已有持仓仍需关注。'

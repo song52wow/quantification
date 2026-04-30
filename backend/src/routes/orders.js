@@ -3,37 +3,9 @@ const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 const { db } = require('../models/db');
 const OKXService = require('../services/okx');
-const CryptoJS = require('crypto-js');
-
-// 获取加密密钥
-function getEncryptionKey() {
-  const key = process.env.ENCRYPTION_KEY;
-  if (!key) throw new Error('ENCRYPTION_KEY environment variable is required');
-  return key;
-}
-
-// 解密
-function decrypt(ciphertext) {
-  try {
-    const bytes = CryptoJS.AES.decrypt(ciphertext, getEncryptionKey());
-    return bytes.toString(CryptoJS.enc.Utf8);
-  } catch (e) {
-    return null;
-  }
-}
-
-// 获取激活的 API Key
-function getActiveApiKey() {
-  const row = db.prepare('SELECT * FROM api_keys WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1').get();
-  if (!row) return null;
-  return {
-    apiKey: decrypt(row.api_key),
-    secretKey: decrypt(row.secret_key),
-    passphrase: row.passphrase ? decrypt(row.passphrase) : null,
-    exchange: row.exchange,
-    simulated: row.simulated === 1,
-  };
-}
+const { logAudit } = require('../services/audit');
+const { getActiveApiKey } = require('../services/apiKeyStore');
+const riskEngine = require('../services/riskEngine');
 
 // 持仓概览（必须在 /:id 之前）
 router.get('/positions/overview', async (req, res) => {
@@ -103,6 +75,32 @@ router.get('/pnl/summary', (req, res) => {
   }
 });
 
+// 对账状态
+router.get('/reconcile/status', (req, res) => {
+  try {
+    const config = db.prepare('SELECT * FROM system_config WHERE id = 1').get() || {};
+    const orphaned = db.prepare(`
+      SELECT id, task_id, symbol, side, status, orphan_reason, updated_at
+      FROM orders
+      WHERE status = 'orphaned'
+      ORDER BY updated_at DESC
+      LIMIT 50
+    `).all();
+    res.json({
+      success: true,
+      data: {
+        last_reconcile_at: config.last_reconcile_at,
+        reconcile_failures: config.reconcile_failures || 0,
+        degraded_mode: config.degraded_mode === 1,
+        degraded_reason: config.degraded_reason,
+        orphaned_orders: orphaned,
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 // 获取所有订单
 router.get('/', (req, res) => {
   try {
@@ -142,7 +140,7 @@ router.get('/:id', (req, res) => {
 });
 
 // 创建订单（内部创建）
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   try {
     const {
       task_id,
@@ -161,6 +159,37 @@ router.post('/', (req, res) => {
 
     if (!exchange || !symbol || !side || !order_type || !status) {
       return res.status(400).json({ success: false, error: '缺少必填字段' });
+    }
+
+    if (['created', 'submitted', 'pending', 'filled', 'partially_filled'].includes(status)) {
+      const task = task_id
+        ? db.prepare('SELECT * FROM tasks WHERE id = ?').get(task_id)
+        : {
+            id: 'manual',
+            symbol,
+            side,
+            order_type,
+            risk_config: JSON.stringify({ allow_existing_position: true }),
+            max_daily_trades: 0,
+            max_slippage_bps: 100,
+          };
+      const apiKey = getActiveApiKey();
+      if (!apiKey) {
+        return res.status(400).json({ success: false, error: '未配置 API Key，不能创建未完成/已成交订单' });
+      }
+      const okxService = new OKXService(apiKey);
+      const orderPrice = Number(price || (amount && quantity ? amount / quantity : 0));
+      const orderQty = Number(quantity || 0);
+      const orderAmount = Number(amount || orderPrice * orderQty);
+      const riskResult = await riskEngine.checkBeforeOrder({
+        task: task || { id: task_id || 'manual', symbol, side, order_type, risk_config: '{}', max_daily_trades: 0 },
+        orderAmount,
+        quantity: orderQty,
+        orderPrice,
+        okxService,
+        currentPrice: orderPrice,
+      });
+      logAudit('manual_order_risk_checked', { taskId: task_id, symbol, side, orderAmount, checks: riskResult.checks }, req.user?.role || 'system');
     }
 
     const id = uuidv4();
@@ -225,7 +254,7 @@ router.post('/:id/close', async (req, res) => {
       return res.status(404).json({ success: false, error: '订单不存在' });
     }
 
-    if (order.status !== 'filled') {
+    if (!['filled', 'protected', 'partially_filled'].includes(order.status)) {
       return res.status(400).json({ success: false, error: '只能平仓已成交订单' });
     }
 
@@ -244,6 +273,8 @@ router.post('/:id/close', async (req, res) => {
     const okxService = new OKXService(apiKey);
     try {
       const closeQty = order.filled_qty || order.quantity;
+      const riskResult = riskEngine.checkManualClose({ order, closeQty });
+      logAudit('manual_close_risk_checked', { orderId: order.id, checks: riskResult.checks }, req.user?.role || 'system');
       let closeResult;
 
       if (order.side === 'buy') {
@@ -254,29 +285,34 @@ router.post('/:id/close', async (req, res) => {
 
       // 查询成交详情获取实际均价
       let exitPrice = order.price;
+      let closeFee = 0;
       try {
         const filledOrder = await okxService.getOrder(order.symbol, closeResult.orderId);
         if (filledOrder && filledOrder.avgPrice && Number(filledOrder.avgPrice) > 0) {
           exitPrice = Number(filledOrder.avgPrice);
         }
+        closeFee = Number(filledOrder?.fee || 0);
       } catch (e) {
         // 查询失败回退到订单记录价格
       }
 
       const entryPrice = order.avg_fill_price || order.entry_price || order.price;
       const qty = order.filled_qty || order.quantity;
-      const realizedPnl = (exitPrice - entryPrice) * qty * (order.side === 'sell' ? -1 : 1);
+      const realizedPnl = (exitPrice - entryPrice) * qty * (order.side === 'sell' ? -1 : 1) - closeFee;
 
       // 更新订单状态
-      db.prepare(`
-        UPDATE orders SET
-          status = 'closed',
-          close_price = ?,
-          realized_pnl = ?,
-          closed_at = datetime('now'),
-          updated_at = datetime('now')
+    db.prepare(`
+      UPDATE orders SET
+        status = 'closed',
+        close_price = ?,
+        close_exchange_order_id = ?,
+        realized_pnl = ?,
+        fee = COALESCE(fee, 0) + ?,
+        closed_at = datetime('now'),
+        updated_at = datetime('now')
         WHERE id = ?
-      `).run(exitPrice, realizedPnl, order.id);
+      `).run(exitPrice, closeResult.orderId, realizedPnl, closeFee, order.id);
+      logAudit('manual_close_order', { orderId: order.id, exchangeOrderId: closeResult.orderId, realizedPnl }, req.user?.role || 'system');
 
       res.json({
         success: true,
@@ -297,6 +333,37 @@ router.post('/:id/close', async (req, res) => {
       return res.status(500).json({ success: false, error: `平仓失败: ${closeError.message}` });
     }
   } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 撤销未成交/部分成交订单
+router.post('/:id/cancel', async (req, res) => {
+  try {
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+    if (!order) {
+      return res.status(404).json({ success: false, error: '订单不存在' });
+    }
+    if (!['pending', 'partially_filled'].includes(order.status)) {
+      return res.status(400).json({ success: false, error: '只能撤销待成交或部分成交订单' });
+    }
+    const apiKey = getActiveApiKey();
+    if (!apiKey) {
+      return res.status(400).json({ success: false, error: '未配置 API Key' });
+    }
+    db.prepare("UPDATE orders SET status = 'canceling', updated_at = datetime('now') WHERE id = ?").run(order.id);
+    const okxService = new OKXService(apiKey);
+    await okxService.cancelOrder(order.symbol, order.exchange_order_id);
+    db.prepare(`
+      UPDATE orders SET status = 'canceled', close_reason = 'manual_cancel',
+        last_reconciled_at = datetime('now'), updated_at = datetime('now')
+      WHERE id = ?
+    `).run(order.id);
+    logAudit('manual_cancel_order', { orderId: order.id, exchangeOrderId: order.exchange_order_id }, req.user?.role || 'system');
+    res.json({ success: true });
+  } catch (error) {
+    db.prepare("UPDATE orders SET status = 'pending', error_message = ?, updated_at = datetime('now') WHERE id = ?")
+      .run(error.message, req.params.id);
     res.status(500).json({ success: false, error: error.message });
   }
 });

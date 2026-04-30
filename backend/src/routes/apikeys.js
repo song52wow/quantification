@@ -1,44 +1,14 @@
 const express = require('express');
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
-const CryptoJS = require('crypto-js');
 const { db } = require('../models/db');
 const OKXService = require('../services/okx');
-
-// 获取加密密钥
-function getEncryptionKey() {
-  const key = process.env.ENCRYPTION_KEY;
-  if (!key) {
-    throw new Error('ENCRYPTION_KEY environment variable is required but not set');
-  }
-  return key;
-}
-
-// 加密 API Key
-function encrypt(text) {
-  return CryptoJS.AES.encrypt(text, getEncryptionKey()).toString();
-}
-
-// 解密 API Key
-function decrypt(ciphertext) {
-  try {
-    const bytes = CryptoJS.AES.decrypt(ciphertext, getEncryptionKey());
-    return bytes.toString(CryptoJS.enc.Utf8);
-  } catch (e) {
-    return null;
-  }
-}
-
-// 获取当前激活的 API Key
-function getActiveApiKey() {
-  const row = db.prepare('SELECT * FROM api_keys WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1').get();
-  return row;
-}
+const { encrypt } = require('../services/secrets');
 
 // 获取所有 API Keys
 router.get('/', (req, res) => {
   try {
-    const keys = db.prepare('SELECT id, exchange, remark, simulated, is_active, created_at, updated_at FROM api_keys ORDER BY created_at DESC').all();
+    const keys = db.prepare('SELECT id, exchange, remark, simulated, is_active, api_key_hint, created_at, updated_at FROM api_keys ORDER BY created_at DESC').all();
     // 不返回明文密钥
     res.json({ success: true, data: keys });
   } catch (error) {
@@ -49,7 +19,7 @@ router.get('/', (req, res) => {
 // 获取单个 API Key
 router.get('/:id', (req, res) => {
   try {
-    const key = db.prepare('SELECT * FROM api_keys WHERE id = ?').get(req.params.id);
+    const key = db.prepare('SELECT id, exchange, remark, simulated, is_active, api_key_hint, created_at, updated_at FROM api_keys WHERE id = ?').get(req.params.id);
     if (!key) {
       return res.status(404).json({ success: false, error: 'API Key 不存在' });
     }
@@ -58,8 +28,8 @@ router.get('/:id', (req, res) => {
       success: true,
       data: {
         ...key,
-        api_key: key.api_key.substring(0, 8) + '****',
-        secret_key: '********',
+        has_api_key: Boolean(key.api_key_hint),
+        masked_api_key: key.api_key_hint ? `${key.api_key_hint}****` : null,
       }
     });
   } catch (error) {
@@ -84,10 +54,12 @@ router.post('/', (req, res) => {
     const encryptedSecretKey = secret_key ? encrypt(secret_key) : null;
     const encryptedPassphrase = passphrase ? encrypt(passphrase) : null;
 
+    const apiKeyHint = api_key ? api_key.slice(0, 6) : null;
+
     db.prepare(`
-      INSERT INTO api_keys (id, exchange, api_key, secret_key, passphrase, remark, simulated)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, exchange || 'okx', encryptedApiKey, encryptedSecretKey, encryptedPassphrase, remark, simulated ? 1 : 0);
+      INSERT INTO api_keys (id, exchange, api_key, secret_key, passphrase, api_key_hint, remark, simulated)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, exchange || 'okx', encryptedApiKey, encryptedSecretKey, encryptedPassphrase, apiKeyHint, remark, simulated ? 1 : 0);
 
     res.json({ success: true, data: { id } });
   } catch (error) {
@@ -111,6 +83,8 @@ router.put('/:id', (req, res) => {
     if (api_key) {
       updates.push('api_key = ?');
       values.push(encrypt(api_key));
+      updates.push('api_key_hint = ?');
+      values.push(api_key.slice(0, 6));
     }
     if (secret_key) {
       updates.push('secret_key = ?');

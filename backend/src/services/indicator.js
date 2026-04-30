@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { recordIndicatorSuccess } = require('./systemState');
 
 class IndicatorService {
   constructor(baseURL = process.env.INDICATOR_API_URL || 'http://localhost:3001') {
@@ -9,7 +10,9 @@ class IndicatorService {
   async healthCheck() {
     try {
       const response = await axios.get(`${this.baseURL}/health`, { timeout: 5000 });
-      return response.data?.status === 'ok';
+      const ok = response.data?.status === 'ok';
+      if (ok) recordIndicatorSuccess();
+      return ok;
     } catch (error) {
       console.error('Indicator service health check failed:', error.message);
       return false;
@@ -25,6 +28,7 @@ class IndicatorService {
       });
 
       if (response.data?.bars) {
+        recordIndicatorSuccess();
         return {
           success: true,
           data: response.data.bars.map(bar => ({
@@ -54,6 +58,7 @@ class IndicatorService {
       });
 
       if (response.data?.bars) {
+        recordIndicatorSuccess();
         return {
           success: true,
           data: response.data.bars,

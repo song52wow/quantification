@@ -2,50 +2,10 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../models/db');
 const OKXService = require('../services/okx');
-const CryptoJS = require('crypto-js');
-const { v4: uuidv4 } = require('uuid');
-
-// 加密密钥
-function getEncryptionKey() {
-  const key = process.env.ENCRYPTION_KEY;
-  if (!key) {
-    throw new Error('ENCRYPTION_KEY environment variable is required but not set');
-  }
-  return key;
-}
-
-// 解密 API Key
-function decrypt(ciphertext) {
-  const key = getEncryptionKey();
-  try {
-    const bytes = CryptoJS.AES.decrypt(ciphertext, key);
-    return bytes.toString(CryptoJS.enc.Utf8);
-  } catch (e) {
-    return null;
-  }
-}
-
-// 获取激活的 API Key
-function getActiveApiKey() {
-  const row = db.prepare('SELECT * FROM api_keys WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1').get();
-  if (!row) return null;
-  return {
-    apiKey: decrypt(row.api_key),
-    secretKey: decrypt(row.secret_key),
-    passphrase: row.passphrase ? decrypt(row.passphrase) : null,
-    exchange: row.exchange,
-    simulated: row.simulated === 1,
-  };
-}
-
-// 审计日志
-function logAudit(action, payload, actorId = 'system') {
-  const id = uuidv4();
-  db.prepare(`
-    INSERT INTO audit_logs (id, actor_id, action, payload)
-    VALUES (?, ?, ?, ?)
-  `).run(id, actorId, action, JSON.stringify(payload));
-}
+const riskEngine = require('../services/riskEngine');
+const { createAlert } = require('../services/alerts');
+const { getActiveApiKey } = require('../services/apiKeyStore');
+const { logAudit } = require('../services/audit');
 
 // 紧急停止：暂停所有任务 + 取消所有挂单
 router.post('/emergency-stop', async (req, res) => {
@@ -89,6 +49,12 @@ router.post('/emergency-stop', async (req, res) => {
       cancel_error: cancelError,
     });
 
+    await createAlert('critical', 'risk', 'Emergency stop activated', 'All running tasks paused and open orders cancellation attempted.', {
+      tasks_paused: runningTasks.length,
+      orders_canceled: canceledCount,
+      cancel_error: cancelError,
+    });
+
     res.json({
       success: true,
       message: 'Emergency stop activated',
@@ -107,17 +73,21 @@ router.post('/emergency-stop', async (req, res) => {
 // 解除紧急停止
 router.post('/emergency-resume', (req, res) => {
   try {
-    // 检查是否需要密码（可选的安全措施）
-    // if (req.body.password !== process.env.EMERGENCY_PASSWORD) {
-    //   return res.status(403).json({ success: false, error: 'Invalid password' });
-    // }
+    const expectedPassword = process.env.EMERGENCY_PASSWORD || process.env.LOGIN_PASSWORD;
+    if (!expectedPassword) {
+      return res.status(500).json({ success: false, error: 'EMERGENCY_PASSWORD or LOGIN_PASSWORD is required to resume trading' });
+    }
+    if (req.body?.password !== expectedPassword) {
+      logAudit('emergency_resume_denied', { actor: req.user?.role || 'unknown' }, req.user?.role || 'system');
+      return res.status(403).json({ success: false, error: 'Invalid emergency password' });
+    }
 
     db.prepare(`
       UPDATE system_config SET emergency_stop = 0, updated_at = datetime('now')
       WHERE id = 1
     `).run();
 
-    logAudit('emergency_resume', {});
+    logAudit('emergency_resume', {}, req.user?.role || 'system');
 
     res.json({ success: true, message: 'Emergency stop released, trading can resume' });
   } catch (error) {
@@ -160,6 +130,15 @@ router.get('/status', (req, res) => {
         emergency_stop_at: config.emergency_stop_at,
         max_global_exposure_usdt: config.max_global_exposure_usdt || 0,
         max_daily_loss_usdt: config.max_daily_loss_usdt || 0,
+        max_running_tasks: config.max_running_tasks || 0,
+        max_daily_trades: config.max_daily_trades || 0,
+        degraded_mode: config.degraded_mode === 1,
+        degraded_reason: config.degraded_reason,
+        last_scheduler_at: config.last_scheduler_at,
+        last_reconcile_at: config.last_reconcile_at,
+        reconcile_failures: config.reconcile_failures || 0,
+        running_tasks: db.prepare("SELECT COUNT(*) AS count FROM tasks WHERE status = 'running'").get()?.count || 0,
+        today_trade_count: riskEngine.getTaskTradeCount ? db.prepare("SELECT COALESCE(SUM(trade_count), 0) AS count FROM task_daily_stats WHERE trade_date = date('now')").get()?.count || 0 : 0,
         current_exposure_usdt: totalExposure,
         today_realized_pnl: pnlResult?.total_pnl || 0,
       }
@@ -172,7 +151,7 @@ router.get('/status', (req, res) => {
 // 更新风控配置
 router.put('/config', (req, res) => {
   try {
-    const { max_global_exposure_usdt, max_daily_loss_usdt } = req.body;
+    const { max_global_exposure_usdt, max_daily_loss_usdt, max_running_tasks, max_daily_trades } = req.body;
 
     const updates = [];
     const values = [];
@@ -184,6 +163,14 @@ router.put('/config', (req, res) => {
     if (max_daily_loss_usdt !== undefined) {
       updates.push('max_daily_loss_usdt = ?');
       values.push(max_daily_loss_usdt);
+    }
+    if (max_running_tasks !== undefined) {
+      updates.push('max_running_tasks = ?');
+      values.push(max_running_tasks);
+    }
+    if (max_daily_trades !== undefined) {
+      updates.push('max_daily_trades = ?');
+      values.push(max_daily_trades);
     }
 
     if (updates.length === 0) {
@@ -198,7 +185,7 @@ router.put('/config', (req, res) => {
     values.push(1);
     db.prepare(`UPDATE system_config SET ${updates.join(', ')} WHERE id = ?`).run(...values);
 
-    logAudit('risk_config_updated', { max_global_exposure_usdt, max_daily_loss_usdt });
+    logAudit('risk_config_updated', { max_global_exposure_usdt, max_daily_loss_usdt, max_running_tasks, max_daily_trades });
 
     res.json({ success: true, message: 'Risk config updated' });
   } catch (error) {

@@ -83,6 +83,8 @@ export const orderApi = {
   getAll: (taskId, limit = 100) => api.get('/orders', { params: { task_id: taskId || undefined, limit } }),
   getById: (id) => api.get(`/orders/${id}`),
   close: (id) => api.post(`/orders/${id}/close`),
+  cancel: (id) => api.post(`/orders/${id}/cancel`),
+  getReconcileStatus: () => api.get('/orders/reconcile/status'),
   getPositionsOverview: () => api.get('/orders/positions/overview'),
   getPnlSummary: () => api.get('/orders/pnl/summary'),
 };
@@ -109,8 +111,12 @@ export const indicatorApi = {
 export const riskApi = {
   getStatus: () => api.get('/risk/status'),
   emergencyStop: () => api.post('/risk/emergency-stop'),
-  emergencyResume: () => api.post('/risk/emergency-resume'),
+  emergencyResume: (data = {}) => api.post('/risk/emergency-resume', data),
   updateConfig: (data) => api.put('/risk/config', data),
+};
+
+export const systemApi = {
+  ready: () => api.get('/system/ready'),
 };
 
 export const backtestApi = {
